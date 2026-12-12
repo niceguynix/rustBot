@@ -2,7 +2,8 @@ use poise::{
     CreateReply,
     serenity_prelude::{CreateEmbed, GuildId},
 };
-use songbird::input::{Input, LiveInput, YoutubeDl};
+use songbird::input::{ChildContainer, Input, YoutubeDl};
+use std::process::{Command, Stdio};
 
 use crate::modals::{ActiveTrack, Context, Error};
 
@@ -55,15 +56,16 @@ pub async fn play(
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
 
     let data = ctx.data().clone();
-    let mut source = if is_url {
+    let mut source = (if is_url {
         YoutubeDl::new(data.http_client.clone(), song.clone())
     } else {
         YoutubeDl::new_search(data.http_client.clone(), song.clone())
-    };
+    });
 
     let result = match source.query(1).await {
         Ok(mut results) => results.remove(0),
         Err(error) => {
+            eprintln!("yt-dlp could not resolve song '{song}': {error}");
             ctx.send(
                 CreateReply::default()
                     .content(format!("Could not find or load that song: {error}"))
@@ -76,21 +78,34 @@ pub async fn play(
     let title = result.title.clone().unwrap_or_else(|| song.clone());
     let page_url = result.webpage_url.clone().unwrap_or_else(|| song.clone());
     let image = result.thumbnail.clone();
-    let stream = match source.get_stream(&result).await {
-        Ok(stream) => stream,
+    // Pipe yt-dlp's audio output directly to Songbird. This uses yt-dlp's own
+    // HTTP client for media downloads, which works in the Dokploy container.
+    let child = match Command::new("yt-dlp")
+        .args([
+            "--no-playlist",
+            "--no-progress",
+            "-f",
+            "ba[abr>0][vcodec=none]/best",
+            "-o",
+            "-",
+        ])
+        .arg(&page_url)
+        .stdout(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
         Err(error) => {
+            eprintln!("Could not start yt-dlp for '{title}': {error}");
             ctx.send(
                 CreateReply::default()
-                    .content(format!("Could not open the audio stream: {error}"))
+                    .content(format!("Could not start yt-dlp: {error}"))
                     .ephemeral(true),
             )
             .await?;
             return Ok(());
         }
     };
-
-    // Reuse the resolved stream and metadata rather than running yt-dlp twice.
-    let input = Input::Live(LiveInput::Raw(stream), Some(Box::new(source)));
+    let input: Input = ChildContainer::from(child).into();
 
     let handler_lock = data.songbird.get_or_insert(guild_id);
     let mut handler = handler_lock.lock().await;
