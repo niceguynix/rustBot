@@ -1,0 +1,26 @@
+
+[package]
+name = "fambot"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dotenv = "0.15.0"
+poise = "0.7.1"
+reqwest = "0.12.28"
+songbird = { version = "0.6.1", features = ["builtin-queue"] }
+tokio = { version = "1.54.1", features = ["full"] }
+
+[dependencies.symphonia]
+version = "0.5.4"
+features = [
+    "aac",
+    "mp3",
+    "isomp4",
+    "alac",
+    "ogg",
+    "vorbis",
+    "pcm",
+    "wav",
+    "flac",
+]
