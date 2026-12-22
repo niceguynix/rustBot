@@ -1,6 +1,6 @@
 use poise::{
     CreateReply,
-    serenity_prelude::CreateEmbed,
+    serenity_prelude::{CreateEmbed, GuildId},
 };
 use songbird::input::{ChildContainer, Input, YoutubeDl};
 use std::process::{Command, Stdio};
@@ -9,7 +9,7 @@ use crate::modals::{ActiveTrack, Context, Error};
 
 // Returns the currently playing track for this guild, removing it from state
 // if playback has already finished.
-pub(crate) async fn active_track(ctx: &Context<'_>) -> Result<(poise::serenity_prelude::GuildId, crate::modals::ActiveTrack), String> {
+pub(crate) async fn active_track(ctx: &Context<'_>) -> Result<(GuildId, ActiveTrack), String> {
     let guild_id = ctx
         .guild_id()
         .ok_or_else(|| "This command only works in a server.".to_owned())?;
@@ -31,11 +31,42 @@ pub(crate) async fn active_track(ctx: &Context<'_>) -> Result<(poise::serenity_p
 
     Ok((
         guild_id,
-        crate::modals::ActiveTrack {
+        ActiveTrack {
             handle: track.handle.clone(),
             title: track.title.clone(),
         },
     ))
+}
+
+// Slash commands must be acknowledged within 3 seconds, but resolving the song
+// and joining the voice channel easily takes longer. Defer immediately and
+// edit the deferred response once playback starts, so Discord never shows
+// "The application did not respond".
+async fn finish(
+    ctx: &Context<'_>,
+    deferred: bool,
+    content: &str,
+    embed: Option<CreateEmbed>,
+) -> Result<(), Error> {
+    let mut builder = poise::CreateReply::default().content(content);
+    if let Some(embed) = embed {
+        builder = builder.embed(embed);
+    }
+
+    if deferred {
+        // Send the followup first so the initial deferred response can be
+        // edited afterwards.
+        let handle = ctx.send(builder.clone()).await?;
+        handle
+            .edit(
+                *ctx,
+                poise::CreateReply::default().content(content),
+            )
+            .await?;
+    } else {
+        ctx.send(builder).await?;
+    }
+    Ok(())
 }
 
 #[poise::command(slash_command, prefix_command)]
@@ -55,13 +86,15 @@ pub async fn play(
         return Ok(());
     }
 
+    // Defer slash interactions immediately: resolving the song takes longer
+    // than Discord's 3-second acknowledgement window.
+    let deferred = matches!(ctx, poise::Context::Application(_));
+    if deferred {
+        ctx.defer_ephemeral().await?;
+    }
+
     let Some(guild_id) = ctx.guild_id() else {
-        ctx.send(
-            CreateReply::default()
-                .content("This command only works in a server.")
-                .ephemeral(true),
-        )
-        .await?;
+        finish(&ctx, deferred, "This command only works in a server.", None).await?;
         return Ok(());
     };
 
@@ -72,12 +105,7 @@ pub async fn play(
             .and_then(|state| state.channel_id)
     });
     let Some(channel_id) = channel_id else {
-        ctx.send(
-            CreateReply::default()
-                .content("You need to be in a voice channel first.")
-                .ephemeral(true),
-        )
-        .await?;
+        finish(&ctx, deferred, "You need to be in a voice channel first.", None).await?;
         return Ok(());
     };
 
@@ -101,10 +129,11 @@ pub async fn play(
         Ok(mut results) => results.remove(0),
         Err(error) => {
             eprintln!("⚠️  yt-dlp could not resolve song '{song}': {error}");
-            ctx.send(
-                CreateReply::default()
-                    .content(format!("Could not find or load that song: {error}"))
-                    .ephemeral(true),
+            finish(
+                &ctx,
+                deferred,
+                &format!("Could not find or load that song: {error}"),
+                None,
             )
             .await?;
             return Ok(());
@@ -140,10 +169,11 @@ pub async fn play(
         Ok(child) => child,
         Err(error) => {
             eprintln!("⚠️  Could not start yt-dlp for '{title}': {error}");
-            ctx.send(
-                CreateReply::default()
-                    .content(format!("Could not start yt-dlp: {error}"))
-                    .ephemeral(true),
+            finish(
+                &ctx,
+                deferred,
+                &format!("Could not start yt-dlp: {error}"),
+                None,
             )
             .await?;
             return Ok(());
@@ -158,10 +188,11 @@ pub async fn play(
     let join_result = call_guard.join(channel_id).await;
     if let Err(error) = join_result {
         eprintln!("❌ Could not join your voice channel for guild '{}': {}", guild_id, error);
-        ctx.send(
-            CreateReply::default()
-                .content(format!("Could not join your voice channel: {error}"))
-                .ephemeral(true),
+        finish(
+            &ctx,
+            deferred,
+            &format!("Could not join your voice channel: {error}"),
+            None,
         )
         .await?;
         return Ok(());
@@ -185,10 +216,11 @@ pub async fn play(
         embed = embed.image(image);
     }
 
-    ctx.send(
-        CreateReply::default()
-            .content(format!("🎶 Now playing: <{page_url}>"))
-            .embed(embed),
+    finish(
+        &ctx,
+        deferred,
+        &format!("🎶 Now playing: <{page_url}>"),
+        Some(embed),
     )
     .await?;
     Ok(())
