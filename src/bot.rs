@@ -5,7 +5,7 @@ use crate::modals::*;
 use poise::PrefixFrameworkOptions;
 use poise::serenity_prelude;
 
-pub async fn create_bot(token: &str) -> poise::serenity_prelude::Client {
+pub async fn create_bot(token: &str) -> Result<poise::serenity_prelude::Client, poise::serenity_prelude::Error> {
     let options = bot_options();
 
     let http_client = reqwest::Client::new();
@@ -34,9 +34,9 @@ pub async fn create_bot(token: &str) -> poise::serenity_prelude::Client {
         .framework(framework)
         // .register_songbird()
         .voice_manager_arc(data.songbird.clone())
-        .await;
+        .await?;
 
-    client.expect("Failed to create bot")
+    Ok(client)
 }
 
 fn bot_options() -> poise::FrameworkOptions<Arc<Data>, Error> {

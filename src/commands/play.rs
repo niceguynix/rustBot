@@ -1,11 +1,42 @@
 use poise::{
     CreateReply,
-    serenity_prelude::{CreateEmbed, GuildId},
+    serenity_prelude::CreateEmbed,
 };
 use songbird::input::{ChildContainer, Input, YoutubeDl};
 use std::process::{Command, Stdio};
 
 use crate::modals::{ActiveTrack, Context, Error};
+
+// Returns the currently playing track for this guild, removing it from state
+// if playback has already finished.
+pub(crate) async fn active_track(ctx: &Context<'_>) -> Result<(poise::serenity_prelude::GuildId, crate::modals::ActiveTrack), String> {
+    let guild_id = ctx
+        .guild_id()
+        .ok_or_else(|| "This command only works in a server.".to_owned())?;
+    let data = ctx.data().clone();
+    let mut tracks = data.active_tracks.lock().await;
+    let track = tracks
+        .get(&guild_id)
+        .ok_or_else(|| "Nothing is playing right now.".to_owned())?;
+
+    if track
+        .handle
+        .get_info()
+        .await
+        .is_ok_and(|info| info.playing.is_done())
+    {
+        tracks.remove(&guild_id);
+        return Err("Nothing is playing right now.".to_owned());
+    }
+
+    Ok((
+        guild_id,
+        crate::modals::ActiveTrack {
+            handle: track.handle.clone(),
+            title: track.title.clone(),
+        },
+    ))
+}
 
 #[poise::command(slash_command, prefix_command)]
 pub async fn play(
@@ -32,13 +63,15 @@ pub async fn play(
         )
         .await?;
         return Ok(());
-    }
+    };
 
-    let Some(channel_id) = ctx
-        .guild()
-        .and_then(|guild| guild.voice_states.get(&ctx.author().id))
-        .and_then(|state| state.channel_id)
-    else {
+    let channel_id = ctx.guild().and_then(|guild| {
+        guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|state| state.channel_id)
+    });
+    let Some(channel_id) = channel_id else {
         ctx.send(
             CreateReply::default()
                 .content("You need to be in a voice channel first.")
@@ -46,7 +79,7 @@ pub async fn play(
         )
         .await?;
         return Ok(());
-    }
+    };
 
     let is_url = song
         .get(..7)
@@ -58,7 +91,7 @@ pub async fn play(
     let data = ctx.data().clone();
 
     // yt-dlp source: direct HTTP download if the song is a URL, otherwise search.
-    let source = if is_url {
+    let mut source = if is_url {
         YoutubeDl::new(data.http_client.clone(), song.clone())
     } else {
         YoutubeDl::new_search(data.http_client.clone(), song.clone())
@@ -87,10 +120,7 @@ pub async fn play(
         Some(page) => page.clone(),
         None => song.clone(),
     };
-    let image = match result.thumbnail {
-        Some(img) => img.clone(),
-        None => song.clone(),
-    };
+    let image = result.thumbnail.clone();
 
     // Spawn yt-dlp. Its stdout (audio) is piped into Songbird so the stream stays alive
     // even if yt-dlp itself fails to get the stream.
@@ -102,11 +132,11 @@ pub async fn play(
             "ba[abr>0][vcodec=none]/best",
             "-o",
             "-",
-        ]
+        ])
         .arg(&page_url)
         .stdout(Stdio::piped())
         .spawn()
-    } {
+    {
         Ok(child) => child,
         Err(error) => {
             eprintln!("⚠️  Could not start yt-dlp for '{title}': {error}");
@@ -123,37 +153,34 @@ pub async fn play(
     let input: Input = ChildContainer::from(child).into();
 
     // Songbird input handler (one lock)
-    let mut songbird_guard = data.songbird.get_or_insert(guild_id).lock().await;
-    let join_result = songbird_guard.join(channel_id).await;
-    let handle = match join_result {
-        Ok(handler) => handler,
-        Err(error) => {
-            eprintln!("❌ Could not join your voice channel for guild '{}': {}", guild_id, error);
-            ctx.send(
-                CreateReply::default()
-                    .content(format!("Could not join your voice channel: {error}"))
-                    .ephemeral(true),
-            )
-            .await?;
-            return Ok(());
-        }
-    };
-    drop(songbird_guard);
-    let active_tracks = data.active_tracks.lock().await;
-    let mut active_track_guard = active_tracks.lock().await;
+    let call_lock = data.songbird.get_or_insert(guild_id);
+    let mut call_guard = call_lock.lock().await;
+    let join_result = call_guard.join(channel_id).await;
+    if let Err(error) = join_result {
+        eprintln!("❌ Could not join your voice channel for guild '{}': {}", guild_id, error);
+        ctx.send(
+            CreateReply::default()
+                .content(format!("Could not join your voice channel: {error}"))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
     // Replace the previous track instead of mixing a second song over it.
-    active_track_guard.stop();
-    drop(active_track_guard);
-    active_tracks.insert(
+    call_guard.stop();
+    let track_handle = call_guard.play_input(input);
+    drop(call_guard);
+    let mut tracks = data.active_tracks.lock().await;
+    tracks.insert(
         guild_id,
         ActiveTrack {
-            handle,
+            handle: track_handle,
             title: title.clone(),
         },
     );
-    drop(active_tracks);
+    drop(tracks);
 
-    let embed = CreateEmbed::new().title(title).url(page_url.clone());
+    let mut embed = CreateEmbed::new().title(title).url(page_url.clone());
     if let Some(image) = image {
         embed = embed.image(image);
     }
