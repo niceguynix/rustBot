@@ -54,15 +54,10 @@ async fn finish(
     }
 
     if deferred {
-        // Send the followup with the embed, then clear the deferred
-        // placeholder so only one message remains.
+        // Send the followup with the embed, then delete the deferred
+        // placeholder (an empty edit is rejected by Discord).
         let handle = ctx.send(builder.clone()).await?;
-        handle
-            .edit(
-                *ctx,
-                poise::CreateReply::default().content(""),
-            )
-            .await?;
+        handle.delete(*ctx).await?;
     } else {
         ctx.send(builder).await?;
     }
