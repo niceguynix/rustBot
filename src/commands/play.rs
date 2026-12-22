@@ -54,13 +54,13 @@ async fn finish(
     }
 
     if deferred {
-        // Send the followup first so the initial deferred response can be
-        // edited afterwards.
+        // Send the followup with the embed, then clear the deferred
+        // placeholder so only one message remains.
         let handle = ctx.send(builder.clone()).await?;
         handle
             .edit(
                 *ctx,
-                poise::CreateReply::default().content(content),
+                poise::CreateReply::default().content(""),
             )
             .await?;
     } else {
