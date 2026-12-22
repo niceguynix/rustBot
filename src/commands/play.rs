@@ -39,12 +39,12 @@ pub(crate) async fn active_track(ctx: &Context<'_>) -> Result<(GuildId, ActiveTr
 }
 
 // Slash commands must be acknowledged within 3 seconds, but resolving the song
-// and joining the voice channel easily takes longer. Defer immediately and
-// edit the deferred response once playback starts, so Discord never shows
-// "The application did not respond".
+// and joining the voice channel easily takes longer. Defer immediately; poise
+// then edits the deferred response in place with the final result, keeping
+// everything in one message with the thumbnail embed.
 async fn finish(
     ctx: &Context<'_>,
-    deferred: bool,
+    _deferred: bool,
     content: &str,
     embed: Option<CreateEmbed>,
 ) -> Result<(), Error> {
@@ -53,14 +53,10 @@ async fn finish(
         builder = builder.embed(embed);
     }
 
-    if deferred {
-        // Send the followup with the embed, then delete the deferred
-        // placeholder (an empty edit is rejected by Discord).
-        let handle = ctx.send(builder.clone()).await?;
-        handle.delete(*ctx).await?;
-    } else {
-        ctx.send(builder).await?;
-    }
+    // For slash commands, poise edits the deferred ephemeral response in
+    // place (it knows an initial response was already sent); for prefix
+    // commands it sends a normal message.
+    ctx.send(builder).await?;
     Ok(())
 }
 
@@ -82,7 +78,8 @@ pub async fn play(
     }
 
     // Defer slash interactions immediately: resolving the song takes longer
-    // than Discord's 3-second acknowledgement window.
+    // than Discord's 3-second acknowledgement window. poise marks the context
+    // as deferred, so later sends edit this deferred response in place.
     let deferred = matches!(ctx, poise::Context::Application(_));
     if deferred {
         ctx.defer_ephemeral().await?;
