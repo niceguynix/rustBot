@@ -1,7 +1,4 @@
-use poise::{
-    CreateReply,
-    serenity_prelude::CreateEmbed,
-};
+use poise::{CreateReply, serenity_prelude::CreateEmbed};
 use songbird::input::{ChildContainer, Input, YoutubeDl};
 use std::process::{Command, Stdio};
 
@@ -11,11 +8,7 @@ use crate::modals::{Context, Error};
 // and joining the voice channel easily takes longer. Defer immediately; poise
 // then edits the deferred response in place with the final result, keeping
 // everything in one message with the thumbnail embed.
-async fn finish(
-    ctx: &Context<'_>,
-    content: &str,
-    embed: Option<CreateEmbed>,
-) -> Result<(), Error> {
+async fn finish(ctx: &Context<'_>, content: &str, embed: Option<CreateEmbed>) -> Result<(), Error> {
     let mut builder = poise::CreateReply::default().content(content);
     if let Some(embed) = embed {
         builder = builder.embed(embed);
@@ -31,8 +24,7 @@ async fn finish(
 #[poise::command(slash_command, prefix_command, user_cooldown = 10)]
 pub async fn play(
     ctx: Context<'_>,
-    #[description = "Song title or direct URL (http/https) for the track"]
-    song: String,
+    #[description = "Song title or direct URL (http/https) for the track"] song: String,
 ) -> Result<(), Error> {
     let song = song.trim().to_owned();
     if song.is_empty() {
@@ -73,8 +65,8 @@ pub async fn play(
         .get(..7)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
         || song
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
 
     let data = ctx.data().clone();
 
@@ -162,7 +154,11 @@ pub async fn play(
         .await?;
         return Ok(());
     }
-    tracing::info!(guild_id = guild_id.get(), channel_id = channel_id.get(), "joined voice channel");
+    tracing::info!(
+        guild_id = guild_id.get(),
+        channel_id = channel_id.get(),
+        "joined voice channel"
+    );
     call_guard.enqueue_input(input).await;
     let position = call_guard.queue().len();
     tracing::info!(guild_id = guild_id.get(), position, title = %title, "track queued");

@@ -83,7 +83,9 @@ fn handle_events<'a>(
                 guard.current_channel()
             };
             // songbird ids are newtypes over NonZeroU64; compare via serenity ids.
-            let Some(bot_channel) = bot_channel.map(|id| serenity_prelude::ChannelId::new(id.0.get())) else {
+            let Some(bot_channel) =
+                bot_channel.map(|id| serenity_prelude::ChannelId::new(id.0.get()))
+            else {
                 return Ok(());
             };
 
@@ -95,7 +97,9 @@ fn handle_events<'a>(
                     guild
                         .voice_states
                         .values()
-                        .filter(|state| state.channel_id == Some(bot_channel) && state.user_id != bot_id)
+                        .filter(|state| {
+                            state.channel_id == Some(bot_channel) && state.user_id != bot_id
+                        })
                         .count()
                 })
                 .unwrap_or(0);
@@ -103,8 +107,13 @@ fn handle_events<'a>(
             if listeners == 0 {
                 // Nobody is listening: disconnect and drop the guild's queue.
                 match ctx.user_data.songbird.remove(guild_id).await {
-                    Ok(()) => tracing::info!(guild_id = guild_id.get(), "no listeners left, disconnected from voice"),
-                    Err(error) => tracing::warn!(guild_id = guild_id.get(), %error, "could not leave empty voice channel"),
+                    Ok(()) => tracing::info!(
+                        guild_id = guild_id.get(),
+                        "no listeners left, disconnected from voice"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(guild_id = guild_id.get(), %error, "could not leave empty voice channel")
+                    }
                 }
             }
         }

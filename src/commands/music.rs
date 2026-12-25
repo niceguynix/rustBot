@@ -103,7 +103,8 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), Error> {
         }
         Ok(()) => {
             tracing::info!(guild_id, user_id, "skipped last track, queue is now empty");
-            ctx.say("⏭️ Skipped the last track — the queue is now empty.").await?;
+            ctx.say("⏭️ Skipped the last track — the queue is now empty.")
+                .await?;
         }
         Err(error) => {
             tracing::warn!(guild_id, user_id, %error, "could not skip playback");
@@ -127,7 +128,8 @@ pub async fn stop(ctx: Context<'_>) -> Result<(), Error> {
     queue.stop();
     let (guild_id, user_id) = log_ids(&ctx);
     tracing::info!(guild_id, user_id, "stopped playback and cleared queue");
-    ctx.say("⏹️ Stopped playback and cleared the queue.").await?;
+    ctx.say("⏹️ Stopped playback and cleared the queue.")
+        .await?;
     Ok(())
 }
 
@@ -145,7 +147,8 @@ pub async fn queue(ctx: Context<'_>) -> Result<(), Error> {
     if remaining == 0 {
         ctx.say("🎶 Nothing else is queued.").await?;
     } else {
-        ctx.say(format!("🎶 {remaining} more track(s) in the queue.")).await?;
+        ctx.say(format!("🎶 {remaining} more track(s) in the queue."))
+            .await?;
     }
     Ok(())
 }
