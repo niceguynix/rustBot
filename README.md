@@ -34,6 +34,10 @@ The `Dockerfile` builds `fambot` as `/usr/local/bin/fambot` using a Rust multi-s
 - Internet access to search/download songs.
 - `yt-dlp` on PATH (baked into the container).
 
+### Logging
+
+Logs are structured `tracing` output, defaulting to `INFO`. The two chattiest dependencies — `serenity` (gateway/shard plumbing) and `songbird` (runner internals, config dumps, event chatter) — default to `WARN`, so the log stream shows fambot's own events (login, voice join, enqueue, playback actions, auto-disconnect) plus any warnings or errors. Override with `RUST_LOG`: e.g. `RUST_LOG=debug` for track-level details, or `RUST_LOG=fambot=debug,serenity=info` for targeted output. `yt-dlp` runs with `--quiet`, so its progress chatter stays out of the logs while real warnings/errors still surface.
+
 ### Build and run
 
 ```bash

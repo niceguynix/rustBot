@@ -121,8 +121,12 @@ pub async fn play(
     // even if yt-dlp itself fails to get the stream.
     let child = match Command::new("yt-dlp")
         .args([
+            // --quiet keeps yt-dlp's own progress chatter (the "[youtube] ..."
+            // and "[download] ..." lines on its stderr) out of the logs; real
+            // warnings and errors still reach stderr, and audio flows through
+            // the piped stdout regardless.
             "--no-playlist",
-            "--no-progress",
+            "--quiet",
             "-f",
             "ba[abr>0][vcodec=none]/best",
             "-o",
