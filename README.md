@@ -12,11 +12,14 @@ A small Discord bot for playing music in voice channels, written in **Rust**. It
 | `!skip` | Skips the current track; the next queued track starts. |
 | `!stop` | Stops playback and clears the whole queue. |
 | `!queue` | Reports how many tracks are still queued. |
+| `!volume <0-200>` | Sets the volume of the current track as a percentage (100 is normal; applies to the current track only). |
 | `!ping` (also `!test`) | Sends `pong bruh`. |
 
 - All commands require the user to be **in a voice channel** — except `!ping`, which works from anywhere.
 - `!play` has a **10-second per-user cooldown** (yt-dlp resolution is expensive).
-- The bot **auto-disconnects** when the last human listener leaves the voice channel.
+- The bot **auto-disconnects** when the last human listener leaves the voice channel, and announces it in the channel the music was played from.
+- If a track cannot finish playing (yt-dlp dies mid-stream — e.g. an HTTP 403 or a removed video), the bot posts a warning in that channel instead of silently moving on.
+- On shutdown signals (SIGTERM/SIGINT — what Docker/Dokploy send on redeploys), the bot leaves every voice channel cleanly before exiting.
 
 ## Setup
 
@@ -45,10 +48,16 @@ cargo build --locked --release
 fambot
 ```
 
+A `pre-push` git hook enforces `cargo fmt`. Enable it once per clone:
+
+```bash
+git config core.hooksPath hooks
+```
+
 ## How it works (brief)
 
 1. **Entry point** (`src/main.rs`) loads `.env` with `dotenv`, reads `DISCORD_TOKEN`, builds the Poise client (`src/bot.rs`) and starts it.
-2. **`!play`** (`src/commands/play.rs`): defers the slash interaction (Discord requires an ack within 3 s), resolves the song via songbird's `YoutubeDl` source (search or URL) for metadata, spawns `yt-dlp` and pipes its stdout into Songbird, joins your voice channel, and enqueues the audio into songbird's **built-in per-guild `TrackQueue`** (the `builtin-queue` feature) — it plays immediately if idle, or after the current track finishes. Replies with an edited deferred message carrying the embed.
+2. **`!play`** (`src/commands/play.rs`): defers the slash interaction (Discord requires an ack within 3 s), resolves the song via songbird's `YoutubeDl` source (search or URL) for metadata, spawns `yt-dlp` and pipes its stdout into Songbird through a wrapper that watches the process exit status (so mid-stream failures get reported), joins your voice channel, and enqueues the audio into songbird's **built-in per-guild `TrackQueue`** (the `builtin-queue` feature) — it plays immediately if idle, or after the current track finishes. Replies with an edited deferred message carrying the embed.
 3. **Queue controls** (`src/commands/music.rs`): `pause`/`resume`/`skip`/`stop`/`queue` fetch the guild's `TrackQueue` via `songbird.get(guild_id)` and act on it. Track state lives entirely inside songbird — the bot keeps no separate track map.
 4. **Auto-disconnect** (`src/bot.rs`): a Poise `event_handler` watches `VOICE_STATE_UPDATE`; when no humans remain in the bot's channel, it calls `songbird.remove(guild_id)` to disconnect and drop the queue.
 5. Intents: `non_privileged() | MESSAGE_CONTENT | GUILD_VOICE_STATES`.
@@ -63,4 +72,5 @@ fambot
 - `src/commands/music.rs` — `!pause`, `!resume`, `!skip`, `!stop`, `!queue`.
 - `src/commands/test.rs` — `!ping`.
 - `Dockerfile` — multi-stage build.
+- `hooks/pre-push` — rustfmt gate for pushes (`git config core.hooksPath hooks`).
 - `.dockerignore` / `.gitignore` — excludes `.git`, `.env`, logs, `target`.

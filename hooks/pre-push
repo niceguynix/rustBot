@@ -1,0 +1,10 @@
+#!/bin/sh
+# Pre-push hook: block the push when Rust code is not rustfmt-clean.
+# Enable once per clone with: git config core.hooksPath hooks
+# If this fails, run `cargo fmt`, commit the changes, and push again.
+
+if ! cargo fmt --check; then
+    echo "" >&2
+    echo "pre-push: Rust code is not formatted. Run 'cargo fmt', commit, then push again." >&2
+    exit 1
+fi
