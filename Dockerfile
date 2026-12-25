@@ -11,10 +11,24 @@ RUN apt-get update \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
+# Build with BuildKit cache mounts for the cargo registry and target dir.
+# These persist on the host across builds, so even when Docker's layer cache
+# is cold or evicted (e.g. Docker 29 + containerd image store), crates are
+# not re-downloaded and dependencies are not recompiled — a source change
+# only recompiles the fambot crate itself.
+# Note: mount only .../registry — /usr/local/cargo itself holds the cargo
+# binary in the rust image and must not be shadowed by the mount.
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-
-RUN cargo build --locked --release
+# COPY can preserve file mtimes older than what the previous build recorded
+# in the cache; touch the sources so cargo always rebuilds the fambot crate.
+# The binary is copied out of the mounted target dir into the layer
+# filesystem, since COPY --from cannot see cache mounts.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/app/target \
+    find src -type f -exec touch {} + \
+    && cargo build --locked --release \
+    && cp /app/target/release/fambot /usr/local/bin/fambot
 
 FROM debian:bookworm-slim AS runtime
 
@@ -49,7 +63,7 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY --from=builder /app/target/release/fambot /usr/local/bin/fambot
+COPY --from=builder /usr/local/bin/fambot /usr/local/bin/fambot
 
 USER fambot
 
