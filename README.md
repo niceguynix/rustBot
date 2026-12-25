@@ -15,7 +15,7 @@ A small Discord bot for playing music in voice channels, written in **Rust**. It
 | `!volume <0-200>` | Sets the volume of the current track as a percentage (100 is normal; applies to the current track only). |
 | `!ping` (also `!test`) | Sends `pong bruh`. |
 
-- All commands require the user to be **in a voice channel** — except `!ping`, which works from anywhere.
+- All music commands require the user to be **in the voice channel the bot is playing in** — `!ping` works from anywhere.
 - `!play` has a **10-second per-user cooldown** (yt-dlp resolution is expensive).
 - The bot **auto-disconnects** when the last human listener leaves the voice channel, and announces it in the channel the music was played from.
 - If a track cannot finish playing (yt-dlp dies mid-stream — e.g. an HTTP 403 or a removed video), the bot posts a warning in that channel instead of silently moving on.
@@ -58,7 +58,7 @@ git config core.hooksPath hooks
 
 1. **Entry point** (`src/main.rs`) loads `.env` with `dotenv`, reads `DISCORD_TOKEN`, builds the Poise client (`src/bot.rs`) and starts it.
 2. **`!play`** (`src/commands/play.rs`): defers the slash interaction (Discord requires an ack within 3 s), resolves the song via songbird's `YoutubeDl` source (search or URL) for metadata, spawns `yt-dlp` and pipes its stdout into Songbird through a wrapper that watches the process exit status (so mid-stream failures get reported), joins your voice channel, and enqueues the audio into songbird's **built-in per-guild `TrackQueue`** (the `builtin-queue` feature) — it plays immediately if idle, or after the current track finishes. Replies with an edited deferred message carrying the embed.
-3. **Queue controls** (`src/commands/music.rs`): `pause`/`resume`/`skip`/`stop`/`queue` fetch the guild's `TrackQueue` via `songbird.get(guild_id)` and act on it. Track state lives entirely inside songbird — the bot keeps no separate track map.
+3. **Queue controls** (`src/commands/music.rs`): `pause`/`resume`/`skip`/`stop`/`queue`/`volume` fetch the guild's `TrackQueue` via `songbird.get(guild_id)` and act on it, after checking the caller is in the bot's voice channel (so bystanders can't control playback). Track state lives entirely inside songbird — the bot keeps no separate track map.
 4. **Auto-disconnect** (`src/bot.rs`): a Poise `event_handler` watches `VOICE_STATE_UPDATE`; when no humans remain in the bot's channel, it calls `songbird.remove(guild_id)` to disconnect and drop the queue.
 5. Intents: `non_privileged() | MESSAGE_CONTENT | GUILD_VOICE_STATES`.
 
@@ -69,7 +69,7 @@ git config core.hooksPath hooks
 - `src/modals/mod.rs` — `Context`, `Error`, `Data`.
 - `src/commands/mod.rs` — re-exports `music`, `play`, `test`.
 - `src/commands/play.rs` — `!play`.
-- `src/commands/music.rs` — `!pause`, `!resume`, `!skip`, `!stop`, `!queue`.
+- `src/commands/music.rs` — `!pause`, `!resume`, `!skip`, `!stop`, `!queue`, `!volume`.
 - `src/commands/test.rs` — `!ping`.
 - `Dockerfile` — multi-stage build.
 - `hooks/pre-push` — rustfmt gate for pushes (`git config core.hooksPath hooks`).

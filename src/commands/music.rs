@@ -1,4 +1,5 @@
 use crate::modals::{Context, Error};
+use poise::serenity_prelude;
 use songbird::tracks::TrackQueue;
 
 // Identifiers for structured log fields (guild id is 0 outside a server,
@@ -10,9 +11,11 @@ fn log_ids(ctx: &Context<'_>) -> (u64, u64) {
     )
 }
 
-// Fetches the built-in queue of this guild's voice connection. TrackQueue is
-// cloneable (it is an Arc over shared state), so it can be handed out after
-// the connection lock is released.
+// Fetches the built-in queue of this guild's voice connection, enforcing that
+// the caller is one of the listeners: they must be in the same voice channel
+// as the bot, so bystanders elsewhere in the server cannot control playback.
+// TrackQueue is cloneable (it is an Arc over shared state), so it can be
+// handed out after the connection lock is released.
 async fn guild_queue(ctx: &Context<'_>) -> Result<TrackQueue, String> {
     let guild_id = ctx
         .guild_id()
@@ -24,13 +27,28 @@ async fn guild_queue(ctx: &Context<'_>) -> Result<TrackQueue, String> {
         .ok_or_else(|| "Nothing is playing right now.".to_owned())?;
 
     let guard = call.lock().await;
-    if guard.current_channel().is_none() {
-        return Err("Nothing is playing right now.".to_owned());
-    }
+    let bot_channel = match guard.current_channel() {
+        Some(channel) => channel,
+        None => return Err("Nothing is playing right now.".to_owned()),
+    };
     let queue = guard.queue().clone();
     if queue.is_empty() {
         return Err("Nothing is playing right now.".to_owned());
     }
+    drop(guard);
+
+    // songbird ids are newtypes over NonZeroU64; compare via serenity ids.
+    let bot_channel = serenity_prelude::ChannelId::new(bot_channel.0.get());
+    let user_channel = ctx.guild().and_then(|guild| {
+        guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|state| state.channel_id)
+    });
+    if user_channel != Some(bot_channel) {
+        return Err("You need to be in the voice channel to use music commands.".to_owned());
+    }
+
     Ok(queue)
 }
 
