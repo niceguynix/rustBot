@@ -27,8 +27,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let token =
         var("DISCORD_TOKEN").map_err(|_| std::io::Error::other("DISCORD_TOKEN is not set"))?;
 
-    let mut client = bot::create_bot(&token).await?;
-    client.start().await?;
+    let (mut client, songbird) = bot::create_bot(&token).await?;
+
+    // Graceful shutdown: Docker/Dokploy send SIGTERM on redeploys; Ctrl+C is
+    // SIGINT for local runs. On either signal, leave every voice channel
+    // cleanly before exiting so Discord does not see abrupt voice drops.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    tokio::select! {
+        started = client.start() => started?,
+        _ = terminate.recv() => tracing::info!("shutdown signal received"),
+        _ = interrupt.recv() => tracing::info!("shutdown signal received"),
+    }
+
+    let guilds: Vec<_> = songbird.iter().map(|(guild_id, _)| guild_id).collect();
+    for guild_id in guilds {
+        if let Err(error) = songbird.remove(guild_id).await {
+            tracing::warn!(
+                guild_id = guild_id.0.get(),
+                %error,
+                "could not leave voice channel on shutdown"
+            );
+        }
+    }
     tracing::info!("fambot shut down");
     Ok(())
 }

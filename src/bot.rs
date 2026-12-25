@@ -7,14 +7,22 @@ use poise::serenity_prelude;
 
 pub async fn create_bot(
     token: &str,
-) -> Result<poise::serenity_prelude::Client, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<
+    (
+        poise::serenity_prelude::Client,
+        std::sync::Arc<songbird::Songbird>,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     let options = bot_options();
 
     let http_client = reqwest::Client::new();
     let songbird = songbird::Songbird::serenity();
     let data = Arc::new(Data {
-        songbird,
+        songbird: songbird.clone(),
         http_client,
+        token: token.to_owned(),
+        notify_channels: Default::default(),
     });
     let data_clone = data.clone();
 
@@ -36,7 +44,9 @@ pub async fn create_bot(
         .voice_manager_arc(data.songbird.clone())
         .await?;
 
-    Ok(client)
+    // The manager is handed back so main can leave voice channels cleanly on
+    // shutdown signals.
+    Ok((client, songbird))
 }
 
 fn bot_options() -> poise::FrameworkOptions<Arc<Data>, Error> {
@@ -49,6 +59,7 @@ fn bot_options() -> poise::FrameworkOptions<Arc<Data>, Error> {
             commands::music::skip(),
             commands::music::stop(),
             commands::music::queue(),
+            commands::music::volume(),
         ],
         event_handler: |ctx, event| Box::pin(handle_events(ctx, event)),
         prefix_options: PrefixFrameworkOptions {
@@ -107,12 +118,38 @@ fn handle_events<'a>(
             if listeners == 0 {
                 // Nobody is listening: disconnect and drop the guild's queue.
                 match ctx.user_data.songbird.remove(guild_id).await {
-                    Ok(()) => tracing::info!(
-                        guild_id = guild_id.get(),
-                        "no listeners left, disconnected from voice"
-                    ),
+                    Ok(()) => {
+                        tracing::info!(
+                            guild_id = guild_id.get(),
+                            "no listeners left, disconnected from voice"
+                        );
+                        // Announce in the channel music was last played from.
+                        // Removing the entry doubles as a guard against duplicate
+                        // announcements when several users leave at once.
+                        let channel = ctx.user_data.notify_channels.lock().await.remove(&guild_id);
+                        if let Some(channel) = channel {
+                            let message = "👋 Left the voice channel — no one was left listening.";
+                            if let Err(error) = channel
+                                .send_message(
+                                    &ctx.serenity_context.http,
+                                    serenity_prelude::CreateMessage::new().content(message),
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    guild_id = guild_id.get(),
+                                    %error,
+                                    "could not send disconnect notice"
+                                );
+                            }
+                        }
+                    }
                     Err(error) => {
-                        tracing::warn!(guild_id = guild_id.get(), %error, "could not leave empty voice channel")
+                        tracing::warn!(
+                            guild_id = guild_id.get(),
+                            %error,
+                            "could not leave empty voice channel"
+                        )
                     }
                 }
             }

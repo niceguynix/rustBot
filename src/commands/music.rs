@@ -152,3 +152,42 @@ pub async fn queue(ctx: Context<'_>) -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[poise::command(slash_command, prefix_command)]
+pub async fn volume(
+    ctx: Context<'_>,
+    #[description = "Volume as a percentage (0-200); 100 is the normal level"] level: u16,
+) -> Result<(), Error> {
+    if level > 200 {
+        ctx.say("Volume must be between 0 and 200.").await?;
+        return Ok(());
+    }
+
+    let queue = match guild_queue(&ctx).await {
+        Ok(queue) => queue,
+        Err(message) => {
+            ctx.say(message).await?;
+            return Ok(());
+        }
+    };
+
+    // songbird's volume is per-track and defaults to 100%, so this applies to
+    // the current track only; newly queued tracks start back at the default.
+    let Some(track) = queue.current() else {
+        ctx.say("Nothing is playing right now.").await?;
+        return Ok(());
+    };
+
+    let (guild_id, user_id) = log_ids(&ctx);
+    match track.set_volume(f32::from(level) / 100.0) {
+        Ok(()) => {
+            tracing::info!(guild_id, user_id, level, "volume changed");
+            ctx.say(format!("🔊 Volume set to {level}%.")).await?;
+        }
+        Err(error) => {
+            tracing::warn!(guild_id, user_id, %error, "could not set volume");
+            ctx.say(format!("Could not set volume: {error}")).await?;
+        }
+    };
+    Ok(())
+}

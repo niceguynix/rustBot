@@ -1,5 +1,5 @@
 use poise::{CreateReply, serenity_prelude::CreateEmbed};
-use songbird::input::{ChildContainer, Input, YoutubeDl};
+use songbird::input::{AudioStream, Input, LiveInput, YoutubeDl, core::io::MediaSource};
 use std::process::{Command, Stdio};
 
 use crate::modals::{Context, Error};
@@ -19,6 +19,106 @@ async fn finish(ctx: &Context<'_>, content: &str, embed: Option<CreateEmbed>) ->
     // commands it sends a normal message.
     ctx.send(builder).await?;
     Ok(())
+}
+
+/// Pipes a spawned `yt-dlp` process into Songbird while watching its exit
+/// status, so mid-stream failures (HTTP 403s, dead streams, removed videos)
+/// are reported instead of looking like a normal track end.
+///
+/// This mirrors Songbird's own `ChildContainer` path — a blocking `MediaSource`
+/// read on Songbird's worker threads — with two additions: when the stream hits
+/// EOF the child's exit status is checked (a non-zero exit posts a notice in
+/// the channel music was played from), and when Songbird drops the input
+/// (skip, stop, disconnect) the child is killed instead of left running.
+struct YtdlpSource {
+    /// `None` once the stream ended and the child was handed to the exit-status
+    /// watcher.
+    child: Option<std::process::Child>,
+    token: String,
+    channel: poise::serenity_prelude::ChannelId,
+    title: String,
+    runtime: tokio::runtime::Handle,
+}
+
+impl YtdlpSource {
+    /// The stream hit EOF: yt-dlp closed stdout, so it is finished or dead.
+    /// Reap it off Songbird's threads and report a non-zero exit as a failure.
+    fn on_stream_end(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        let notify_runtime = runtime.clone();
+        let token = self.token.clone();
+        let channel = self.channel;
+        let title = std::mem::take(&mut self.title);
+        runtime.spawn_blocking(move || {
+            match child.wait() {
+                Ok(status) if !status.success() => {
+                    tracing::warn!(title = %title, %status, "yt-dlp exited non-zero while streaming");
+                    notify_runtime.spawn(async move {
+                        let http = poise::serenity_prelude::Http::new(&token);
+                        let content = format!("⚠️ Could not finish playing **{title}**.");
+                        if let Err(error) = channel
+                            .send_message(
+                                &http,
+                                poise::serenity_prelude::CreateMessage::new().content(content),
+                            )
+                            .await
+                        {
+                            tracing::warn!(%error, "could not send track failure notice");
+                        }
+                    });
+                }
+                // Clean exit: the track simply ended.
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "could not wait for yt-dlp process"),
+            }
+        });
+    }
+}
+
+impl std::io::Read for YtdlpSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(stdout) = self.child.as_mut().and_then(|child| child.stdout.as_mut()) else {
+            return Ok(0);
+        };
+        let read = stdout.read(buf)?;
+        // A zero-length read on a non-empty buffer is EOF: yt-dlp closed stdout.
+        if read == 0 && !buf.is_empty() {
+            self.on_stream_end();
+        }
+        Ok(read)
+    }
+}
+
+impl std::io::Seek for YtdlpSource {
+    fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        Err(std::io::Error::other(
+            "yt-dlp stream does not support seeking",
+        ))
+    }
+}
+
+impl MediaSource for YtdlpSource {
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        None
+    }
+}
+
+impl Drop for YtdlpSource {
+    fn drop(&mut self) {
+        // Songbird stopped reading (skip, stop, disconnect): kill yt-dlp so it
+        // is not left running. A stream that already ended has taken the child.
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 #[poise::command(slash_command, prefix_command, user_cooldown = 10)]
@@ -109,8 +209,9 @@ pub async fn play(
     let image = result.thumbnail.clone();
     tracing::debug!(title = %title, page_url = %page_url, "resolved track");
 
-    // Spawn yt-dlp. Its stdout (audio) is piped into Songbird so the stream stays alive
-    // even if yt-dlp itself fails to get the stream.
+    // Spawn yt-dlp. Its stdout (audio) is piped into Songbird through
+    // YtdlpSource, which watches the process exit status so mid-stream failures
+    // are reported instead of looking like a normal track end.
     let child = match Command::new("yt-dlp")
         .args([
             // --quiet keeps yt-dlp's own progress chatter (the "[youtube] ..."
@@ -136,7 +237,18 @@ pub async fn play(
         }
     };
 
-    let input: Input = ChildContainer::from(child).into();
+    let input: Input = Input::Live(
+        LiveInput::Raw(AudioStream {
+            input: Box::new(YtdlpSource {
+                child: Some(child),
+                token: data.token.clone(),
+                channel: ctx.channel_id(),
+                title: title.clone(),
+                runtime: tokio::runtime::Handle::current(),
+            }) as Box<dyn MediaSource>,
+        }),
+        None,
+    );
 
     // Hold the connection lock across join + enqueue so two concurrent plays
     // cannot interleave and orphan a track. songbird's built-in queue then
@@ -163,6 +275,13 @@ pub async fn play(
     let position = call_guard.queue().len();
     tracing::info!(guild_id = guild_id.get(), position, title = %title, "track queued");
     drop(call_guard);
+
+    // Remember the text channel for out-of-band notices about this guild's
+    // playback (track failures, auto-disconnect announcements).
+    data.notify_channels
+        .lock()
+        .await
+        .insert(guild_id, ctx.channel_id());
 
     let content = if position <= 1 {
         format!("🎶 Now playing: <{page_url}>")
