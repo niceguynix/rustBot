@@ -21,7 +21,7 @@ pub async fn create_bot(
     let framework = poise::Framework::builder()
         .setup(move |ctx, ready, framework| {
             Box::pin(async move {
-                println!("Logged in as: {}", ready.user.name);
+                tracing::info!(user = %ready.user.name, user_id = %ready.user.id, "logged in");
                 poise::builtins::register_globally(ctx, &framework.options().commands).await?;
                 Ok(data_clone)
             })
@@ -102,8 +102,9 @@ fn handle_events<'a>(
 
             if listeners == 0 {
                 // Nobody is listening: disconnect and drop the guild's queue.
-                if let Err(error) = ctx.user_data.songbird.remove(guild_id).await {
-                    eprintln!("⚠️  Could not leave empty voice channel in guild {guild_id}: {error}");
+                match ctx.user_data.songbird.remove(guild_id).await {
+                    Ok(()) => tracing::info!(guild_id = guild_id.get(), "no listeners left, disconnected from voice"),
+                    Err(error) => tracing::warn!(guild_id = guild_id.get(), %error, "could not leave empty voice channel"),
                 }
             }
         }

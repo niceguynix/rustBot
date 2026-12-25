@@ -88,7 +88,13 @@ pub async fn play(
     let result = match source.query(1).await {
         Ok(mut results) => results.remove(0),
         Err(error) => {
-            eprintln!("⚠️  yt-dlp could not resolve song '{song}': {error}");
+            tracing::warn!(
+                guild_id = guild_id.get(),
+                user_id = ctx.author().id.get(),
+                song = %song,
+                %error,
+                "yt-dlp could not resolve song"
+            );
             finish(
                 &ctx,
                 &format!("Could not find or load that song: {error}"),
@@ -109,6 +115,7 @@ pub async fn play(
         None => song.clone(),
     };
     let image = result.thumbnail.clone();
+    tracing::debug!(title = %title, page_url = %page_url, "resolved track");
 
     // Spawn yt-dlp. Its stdout (audio) is piped into Songbird so the stream stays alive
     // even if yt-dlp itself fails to get the stream.
@@ -127,7 +134,7 @@ pub async fn play(
     {
         Ok(child) => child,
         Err(error) => {
-            eprintln!("⚠️  Could not start yt-dlp for '{title}': {error}");
+            tracing::warn!(guild_id = guild_id.get(), title = %title, %error, "could not start yt-dlp");
             finish(&ctx, &format!("Could not start yt-dlp: {error}"), None).await?;
             return Ok(());
         }
@@ -142,7 +149,7 @@ pub async fn play(
     let call_lock = data.songbird.get_or_insert(guild_id);
     let mut call_guard = call_lock.lock().await;
     if let Err(error) = call_guard.join(channel_id).await {
-        eprintln!("❌ Could not join your voice channel for guild '{}': {}", guild_id, error);
+        tracing::warn!(guild_id = guild_id.get(), channel_id = channel_id.get(), %error, "could not join voice channel");
         finish(
             &ctx,
             &format!("Could not join your voice channel: {error}"),
@@ -151,8 +158,10 @@ pub async fn play(
         .await?;
         return Ok(());
     }
+    tracing::info!(guild_id = guild_id.get(), channel_id = channel_id.get(), "joined voice channel");
     call_guard.enqueue_input(input).await;
     let position = call_guard.queue().len();
+    tracing::info!(guild_id = guild_id.get(), position, title = %title, "track queued");
     drop(call_guard);
 
     let content = if position <= 1 {

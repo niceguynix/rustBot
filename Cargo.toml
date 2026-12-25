@@ -10,6 +10,9 @@ poise = "0.7.1"
 reqwest = "0.12.28"
 songbird = { version = "0.6.1", features = ["builtin-queue"] }
 tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1"
+tracing-log = { version = "0.2", features = ["log-tracer", "std"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dependencies.symphonia]
 version = "0.5.4"

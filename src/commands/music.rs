@@ -1,6 +1,15 @@
 use crate::modals::{Context, Error};
 use songbird::tracks::TrackQueue;
 
+// Identifiers for structured log fields (guild id is 0 outside a server,
+// which the commands already reject before acting).
+fn log_ids(ctx: &Context<'_>) -> (u64, u64) {
+    (
+        ctx.guild_id().map_or(0, |guild| guild.get()),
+        ctx.author().id.get(),
+    )
+}
+
 // Fetches the built-in queue of this guild's voice connection. TrackQueue is
 // cloneable (it is an Arc over shared state), so it can be handed out after
 // the connection lock is released.
@@ -35,11 +44,16 @@ pub async fn pause(ctx: Context<'_>) -> Result<(), Error> {
         }
     };
 
+    let (guild_id, user_id) = log_ids(&ctx);
     match queue.pause() {
-        Ok(()) => ctx.say("⏸️ Paused playback.").await?,
+        Ok(()) => {
+            tracing::info!(guild_id, user_id, "playback paused");
+            ctx.say("⏸️ Paused playback.").await?;
+        }
         Err(error) => {
+            tracing::warn!(guild_id, user_id, %error, "could not pause playback");
             ctx.say(format!("Could not pause playback: {error}"))
-                .await?
+                .await?;
         }
     };
     Ok(())
@@ -55,11 +69,16 @@ pub async fn resume(ctx: Context<'_>) -> Result<(), Error> {
         }
     };
 
+    let (guild_id, user_id) = log_ids(&ctx);
     match queue.resume() {
-        Ok(()) => ctx.say("▶️ Resumed playback.").await?,
+        Ok(()) => {
+            tracing::info!(guild_id, user_id, "playback resumed");
+            ctx.say("▶️ Resumed playback.").await?;
+        }
         Err(error) => {
+            tracing::warn!(guild_id, user_id, %error, "could not resume playback");
             ctx.say(format!("Could not resume playback: {error}"))
-                .await?
+                .await?;
         }
     };
     Ok(())
@@ -75,12 +94,20 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), Error> {
         }
     };
 
+    let (guild_id, user_id) = log_ids(&ctx);
     let had_more = queue.len() > 1;
     match queue.skip() {
-        Ok(()) if had_more => ctx.say("⏭️ Skipped to the next track.").await?,
-        Ok(()) => ctx.say("⏭️ Skipped the last track — the queue is now empty.").await?,
+        Ok(()) if had_more => {
+            tracing::info!(guild_id, user_id, "skipped to next track");
+            ctx.say("⏭️ Skipped to the next track.").await?;
+        }
+        Ok(()) => {
+            tracing::info!(guild_id, user_id, "skipped last track, queue is now empty");
+            ctx.say("⏭️ Skipped the last track — the queue is now empty.").await?;
+        }
         Err(error) => {
-            ctx.say(format!("Could not skip playback: {error}")).await?
+            tracing::warn!(guild_id, user_id, %error, "could not skip playback");
+            ctx.say(format!("Could not skip playback: {error}")).await?;
         }
     };
     Ok(())
@@ -98,6 +125,8 @@ pub async fn stop(ctx: Context<'_>) -> Result<(), Error> {
 
     // Stops the current track and clears everything still queued.
     queue.stop();
+    let (guild_id, user_id) = log_ids(&ctx);
+    tracing::info!(guild_id, user_id, "stopped playback and cleared queue");
     ctx.say("⏹️ Stopped playback and cleared the queue.").await?;
     Ok(())
 }
