@@ -10,6 +10,26 @@ pub struct PinInfo {
     pub message: poise::serenity_prelude::MessageId,
 }
 
+/// A guild's live lyrics sync: the flag its updater task watches to stop
+/// (set by `!lyrics` replacements, the ⏹ button, or track changes).
+pub type LyricsStop = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// One guild's listening stats for the current session (in-memory; resets on
+/// restart). Counted by the track-start observer as tracks begin playing.
+#[derive(Default)]
+pub struct GuildStats {
+    pub tracks_played: u64,
+    pub listen_seconds: u64,
+    /// Per-requester totals, keyed by display name.
+    pub per_user: std::collections::HashMap<String, UserStats>,
+}
+
+#[derive(Default)]
+pub struct UserStats {
+    pub tracks: u64,
+    pub seconds: u64,
+}
+
 //Custom User Data Structure
 //
 // Playback state lives inside songbird: each guild's voice connection handler
@@ -37,4 +57,11 @@ pub struct Data {
     /// track-start observer, edited on each track change, deleted on drain.
     pub pins:
         tokio::sync::Mutex<std::collections::HashMap<poise::serenity_prelude::GuildId, PinInfo>>,
+    /// Per-guild live lyrics sync (see [`LyricsStop`]): the stop flag of the
+    /// task editing the message `!lyrics` posted.
+    pub lyrics:
+        tokio::sync::Mutex<std::collections::HashMap<poise::serenity_prelude::GuildId, LyricsStop>>,
+    /// Per-guild session listening stats (see [`GuildStats`]).
+    pub stats:
+        tokio::sync::Mutex<std::collections::HashMap<poise::serenity_prelude::GuildId, GuildStats>>,
 }

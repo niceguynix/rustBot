@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use poise::serenity_prelude::{
-    ActivityData, ChannelId, CreateEmbed, CreateMessage, EditMessage, GuildId,
+    ActivityData, ButtonStyle, ChannelId, CreateActionRow, CreateEmbed, CreateMessage, EditMessage,
+    GuildId,
 };
 use songbird::events::{Event, EventContext, EventData, EventHandler, TrackEvent};
 use songbird::tracks::{PlayMode, Track, TrackHandle};
@@ -115,6 +116,22 @@ impl TrackObserver {
         }
 
         let meta = handle.data::<TrackMeta>();
+
+        // Session listening stats (in-memory; reset on restart). Counted here
+        // so every track that actually became current is included, even if the
+        // channel notice below cannot be posted.
+        {
+            let mut stats = self.data.stats.lock().await;
+            let entry = stats.entry(self.guild_id).or_default();
+            entry.tracks_played += 1;
+            let user = entry.per_user.entry(meta.requested_by.clone()).or_default();
+            user.tracks += 1;
+            if let Some(duration) = meta.duration {
+                let seconds = duration.as_secs();
+                entry.listen_seconds += seconds;
+                user.seconds += seconds;
+            }
+        }
 
         // Presence first: "Listening to 🎶 <title>". It doesn't depend on the
         // text channel, so it is set even when no channel is remembered yet.
@@ -236,7 +253,10 @@ impl TrackObserver {
         }
 
         match channel
-            .send_message(&*self.serenity.http, CreateMessage::new().embed(embed))
+            .send_message(
+                &*self.serenity.http,
+                CreateMessage::new().embed(embed).components(pin_buttons()),
+            )
             .await
         {
             Ok(message) => {
@@ -251,6 +271,17 @@ impl TrackObserver {
             Err(error) => tracing::warn!(%error, "could not post now-playing pin"),
         }
     }
+}
+
+/// The pinned message's control buttons (`fambot:pin:*` ids, routed by
+/// `handle_panel_click`). They only perform actions: the observer re-renders
+/// the pin when the next track begins, or deletes it when the queue drains.
+fn pin_buttons() -> Vec<CreateActionRow> {
+    vec![CreateActionRow::Buttons(vec![
+        crate::commands::controls::button("pin:skip", "Skip", "⏭️", ButtonStyle::Secondary),
+        crate::commands::controls::button("pin:loop", "Loop", "🔁", ButtonStyle::Secondary),
+        crate::commands::controls::button("pin:stop", "Stop", "⏹️", ButtonStyle::Danger),
+    ])]
 }
 
 /// The presence name for the current track, truncated to Discord's 128-char

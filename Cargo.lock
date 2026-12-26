@@ -822,6 +822,7 @@ dependencies = [
  "dotenv",
  "poise",
  "reqwest",
+ "serde_json",
  "songbird",
  "symphonia",
  "tokio",

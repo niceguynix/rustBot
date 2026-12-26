@@ -24,6 +24,8 @@ pub async fn create_bot(
         token: token.to_owned(),
         notify_channels: Default::default(),
         pins: Default::default(),
+        lyrics: Default::default(),
+        stats: Default::default(),
     });
     let data_clone = data.clone();
 
@@ -62,6 +64,8 @@ fn bot_options() -> poise::FrameworkOptions<Arc<Data>, Error> {
             commands::music::queue(),
             commands::music::volume(),
             commands::controls::controls(),
+            commands::lyrics::lyrics(),
+            commands::stats::stats(),
         ],
         event_handler: |ctx, event| Box::pin(handle_events(ctx, event)),
         prefix_options: PrefixFrameworkOptions {

@@ -5,10 +5,11 @@
 //! button performs the matching action on the guild's queue and edits the
 //! panel in place, so the UI stays in sync with playback.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use poise::{CreateReply, serenity_prelude, serenity_prelude::CreateEmbed};
-use songbird::tracks::{LoopState, PlayMode, TrackHandle, TrackState};
+use songbird::tracks::{LoopState, PlayMode, TrackHandle, TrackResult, TrackState};
 
 use crate::commands::music::guild_queue;
 use crate::modals::{Context, Data, Error};
@@ -55,7 +56,9 @@ fn progress_bar(position: Duration, total: Duration) -> String {
     )
 }
 
-fn button(
+/// Builds one button with a `fambot:`-prefixed custom id. Shared by the panel
+/// and the pinned now-playing message's buttons (see `handle_panel_click`).
+pub(crate) fn button(
     action: &str,
     label: &str,
     emoji: &str,
@@ -106,6 +109,23 @@ fn panel_buttons(state: &TrackState) -> Vec<serenity_prelude::CreateActionRow> {
             button("close", "Close", "❌", ButtonStyle::Secondary),
         ]),
     ]
+}
+
+/// Toggles infinite looping on a track, based on its current loop state.
+async fn toggle_loop(track: &TrackHandle) -> TrackResult<()> {
+    let looping = track
+        .get_info()
+        .await
+        .map(|state| match state.loops {
+            LoopState::Infinite => true,
+            LoopState::Finite(count) => count.get() > 0,
+        })
+        .unwrap_or(false);
+    if looping {
+        track.disable_loop()
+    } else {
+        track.enable_loop()
+    }
 }
 
 /// Renders the panel for the given track: embed + buttons reflecting its
@@ -276,6 +296,38 @@ pub async fn handle_panel_click(
         return;
     };
 
+    // Lyrics stop button: flag the guild's live-lyrics task to wind down; the
+    // message itself stays where it is.
+    if action == "lyrics:stop" {
+        if let Some(stop) = data.lyrics.lock().await.remove(&guild_id) {
+            stop.store(true, Ordering::Relaxed);
+        }
+        acknowledge(interaction, http).await;
+        return;
+    }
+
+    // Pinned now-playing buttons: perform the action only — the track-start
+    // observer re-renders the pin when the next track begins (or deletes it
+    // when the queue drains), so there is nothing to redraw here.
+    if let Some(pin_action) = action.strip_prefix("pin:") {
+        let result = match pin_action {
+            "skip" => queue.skip(),
+            "stop" => {
+                queue.stop();
+                Ok(())
+            }
+            "loop" => toggle_loop(&track).await,
+            _ => return,
+        };
+        if let Err(error) = result {
+            tracing::warn!(action, %error, "now-playing pin action failed");
+            reject(interaction, http, &format!("Could not do that: {error}")).await;
+            return;
+        }
+        acknowledge(interaction, http).await;
+        return;
+    }
+
     if action == "close" {
         acknowledge(interaction, http).await;
         if let Err(error) = interaction
@@ -308,21 +360,7 @@ pub async fn handle_panel_click(
             queue.stop();
             Ok(())
         }
-        "loop" => {
-            let looping = track
-                .get_info()
-                .await
-                .map(|state| match state.loops {
-                    LoopState::Infinite => true,
-                    LoopState::Finite(count) => count.get() > 0,
-                })
-                .unwrap_or(false);
-            if looping {
-                track.disable_loop()
-            } else {
-                track.enable_loop()
-            }
-        }
+        "loop" => toggle_loop(&track).await,
         "voldown" | "volup" => {
             let delta = if action == "voldown" { -0.1 } else { 0.1 };
             track
