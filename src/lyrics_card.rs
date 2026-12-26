@@ -1,57 +1,37 @@
-//! Apple Music-style lyric cards, rendered in-process and posted as an image
-//! attachment by `!lyrics`.
+//! Apple Music-style lyric card artwork, rendered in-process by `!lyrics`.
 //!
-//! The card is built in two steps so live sync stays cheap: [`LyricsCard::new`]
-//! decodes the album art and paints the static base (blurred/darkened art
-//! background, header with rounded thumbnail, title and artist), caching it
-//! for the whole track. Each frame copies that base and draws only the lyric
-//! window and progress line.
+//! Live sync posts a native Discord Components V2 container: the lyric lines,
+//! progress and stop button are native components that Discord edits in place
+//! (no attachment swap, no loading flicker, and always current after a channel
+//! remount). The container is topped by a static 1600x900 header banner
+//! rendered here from the album art — blurred/darkened art backdrop, rounded
+//! album-art thumbnail, title and artist — plus an accent colour sampled from
+//! the art. The banner and accent never change during a song, so the message's
+//! per-line edits only touch text components.
 //!
-//! Live sync uses [`LyricsCard::render_animation`]: the whole upcoming lyric
-//! sequence is encoded into one animated WebP (one frame per line, timed to
-//! the song), so Discord plays the line changes locally without replacing the
-//! attachment — and without the loading flash every attachment swap causes.
-//! [`LyricsCard::render`] produces a single static JPEG frame for pauses and
-//! fallbacks.
-//!
-//! Rendering is pure Rust (`image` + `ab_glyph` + `webp-animation`) with Inter
-//! TTF subsets bundled under `assets/fonts/`, so the runtime container needs
-//! no fonts.
+//! Rendering is pure Rust (`image` + `ab_glyph`) with Inter TTF subsets
+//! bundled under `assets/fonts/`, so the runtime container needs no fonts.
 
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, Rgba, RgbaImage};
-use webp_animation::{AnimParams, ColorMode, Encoder, EncoderOptions, EncodingConfig};
 
-use crate::commands::controls::fmt_time;
+use crate::commands::controls::PANEL_COLOR;
 
-/// Card dimensions (16:9, matching what Discord displays inline).
+/// Banner dimensions (16:9, matching the Apple Music-style card).
 const WIDTH: u32 = 1600;
 const HEIGHT: u32 = 900;
-/// JPEG quality for the static card (pauses and fallbacks).
+/// JPEG quality for the banner attachment.
 const JPEG_QUALITY: u8 = 82;
-/// Lossy WebP quality for the animated card.
-const WEBP_QUALITY: f32 = 82.0;
-/// How long the final animation frame is held before the animation ends. The
-/// client keeps the final frame on screen afterwards, so this only needs to
-/// cover any pause at the very end of the track.
-const FINAL_FRAME_HOLD: Duration = Duration::from_secs(60);
-/// Widest a lyric line may be before it is shrunk, then ellipsized.
-const MAX_LINE_WIDTH: f32 = 1360.0;
 /// Widest the header title/artist may be before they are shrunk.
 const HEADER_TEXT_X: f32 = 200.0;
 const HEADER_TEXT_WIDTH: f32 = 1320.0;
 
 const WHITE: Rgba<u8> = Rgba([255, 255, 255, 255]);
-const BLACK: Rgba<u8> = Rgba([0, 0, 0, 255]);
 const DIM: Rgba<u8> = Rgba([0xb2, 0xb9, 0xc4, 255]);
-const FAINT: Rgba<u8> = Rgba([0x74, 0x7c, 0x8a, 255]);
-const TRACK: Rgba<u8> = Rgba([0x44, 0x4b, 0x5a, 255]);
-const TIME: Rgba<u8> = Rgba([0xc3, 0xc9, 0xd4, 255]);
 
 fn rgb(r: u8, g: u8, b: u8) -> Rgba<u8> {
     Rgba([r, g, b, 255])
@@ -166,78 +146,6 @@ fn rr_cov(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
     (0.5 - d).clamp(0.0, 1.0)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rr_fill(
-    img: &mut RgbaImage,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    r: f32,
-    color: Rgba<u8>,
-    alpha: f32,
-) {
-    let iw = img.width() as i32;
-    let ih = img.height() as i32;
-    let ix0 = ((x0.floor() as i32) - 1).max(0) as u32;
-    let ix1 = ((x1.ceil() as i32) + 1).min(iw) as u32;
-    let iy0 = ((y0.floor() as i32) - 1).max(0) as u32;
-    let iy1 = ((y1.ceil() as i32) + 1).min(ih) as u32;
-    for yy in iy0..iy1 {
-        for xx in ix0..ix1 {
-            let cov = rr_cov(xx as f32, yy as f32, x0, y0, x1, y1, r) * alpha;
-            if cov > 0.0 {
-                blend_pixel(img, xx as i64, yy as i64, color, cov);
-            }
-        }
-    }
-}
-
-fn circle(img: &mut RgbaImage, cx: f32, cy: f32, r: f32, color: Rgba<u8>) {
-    let rad = (r + 1.5) as i32;
-    for dy in -rad..=rad {
-        for dx in -rad..=rad {
-            let d = ((dx * dx + dy * dy) as f32).sqrt();
-            let cov = (r + 0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                blend_pixel(
-                    img,
-                    (cx + dx as f32) as i64,
-                    (cy + dy as f32) as i64,
-                    color,
-                    cov,
-                );
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_progress(
-    img: &mut RgbaImage,
-    x0: f32,
-    y: f32,
-    x1: f32,
-    h: f32,
-    frac: f32,
-    track: Rgba<u8>,
-    fill: Rgba<u8>,
-) {
-    rr_fill(img, x0, y - h / 2.0, x1, y + h / 2.0, h / 2.0, track, 1.0);
-    let fw = ((x1 - x0) * frac.clamp(0.0, 1.0)).max(h);
-    rr_fill(
-        img,
-        x0,
-        y - h / 2.0,
-        x0 + fw,
-        y + h / 2.0,
-        h / 2.0,
-        fill,
-        1.0,
-    );
-    circle(img, x0 + fw, y, h * 0.9, fill);
-}
-
 fn paste_art_rounded(img: &mut RgbaImage, art: &DynamicImage, x0: f32, y0: f32, size: f32, r: f32) {
     let s = size as u32;
     let tile = art.resize_to_fill(s, s, FilterType::Lanczos3).to_rgba8();
@@ -350,71 +258,8 @@ fn draw_text(
     baseline: f32,
     color: Rgba<u8>,
     tracking: f32,
-    shadow: Option<(f32, f32, Rgba<u8>)>,
 ) {
-    if let Some((sx, sy, sc)) = shadow {
-        glyph_pass(
-            img,
-            font,
-            scale,
-            text,
-            x + sx,
-            baseline + sy,
-            sc,
-            tracking,
-            0.7,
-        );
-    }
     glyph_pass(img, font, scale, text, x, baseline, color, tracking, 1.0);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_text_center(
-    img: &mut RgbaImage,
-    font: &FontArc,
-    scale: PxScale,
-    text: &str,
-    cx: f32,
-    baseline: f32,
-    color: Rgba<u8>,
-    tracking: f32,
-    shadow: Option<(f32, f32, Rgba<u8>)>,
-) {
-    let w = text_width(font, scale, text, tracking);
-    draw_text(
-        img,
-        font,
-        scale,
-        text,
-        cx - w / 2.0,
-        baseline,
-        color,
-        tracking,
-        shadow,
-    );
-}
-
-fn draw_text_right(
-    img: &mut RgbaImage,
-    font: &FontArc,
-    scale: PxScale,
-    text: &str,
-    right: f32,
-    baseline: f32,
-    color: Rgba<u8>,
-) {
-    let w = text_width(font, scale, text, 0.0);
-    draw_text(
-        img,
-        font,
-        scale,
-        text,
-        right - w,
-        baseline,
-        color,
-        0.0,
-        None,
-    );
 }
 
 /// Fits `text` into `max_width`: shrinks the scale (down to 60% of `base`,
@@ -456,10 +301,48 @@ fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Picks a vibrant accent colour from the album art for the container bar.
+/// Near-black/near-white pixels are ignored and saturated pixels weighted
+/// more; very dark averages are lifted so the accent stays visible on dark
+/// Discord containers.
+fn accent_color(art: &DynamicImage) -> u32 {
+    let tile = art.resize_to_fill(24, 24, FilterType::Triangle).to_rgb8();
+    let mut sum = [0.0_f64; 3];
+    let mut weight_sum = 0.0;
+    for p in tile.pixels() {
+        let [r, g, b] = p.0.map(f64::from);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        if max < 12.0 || min > 245.0 {
+            continue;
+        }
+        let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
+        let weight = 1.0 + 4.0 * sat;
+        sum[0] += r * weight;
+        sum[1] += g * weight;
+        sum[2] += b * weight;
+        weight_sum += weight;
+    }
+    if weight_sum == 0.0 {
+        return PANEL_COLOR;
+    }
+    let mut rgb = [
+        sum[0] / weight_sum,
+        sum[1] / weight_sum,
+        sum[2] / weight_sum,
+    ];
+    let peak = rgb[0].max(rgb[1]).max(rgb[2]);
+    if peak > 0.0 && peak < 150.0 {
+        let scale = 150.0 / peak;
+        rgb = rgb.map(|channel| (channel * scale).min(255.0));
+    }
+    let [r, g, b] = rgb.map(|channel| channel.round().clamp(0.0, 255.0) as u32);
+    (r << 16) | (g << 8) | b
+}
+
 // ---------- fonts ----------
 
 struct Fonts {
-    reg: FontArc,
     med: FontArc,
     semi: FontArc,
 }
@@ -472,7 +355,6 @@ fn fonts() -> &'static Fonts {
             FontArc::try_from_slice(bytes).expect("bundled Inter font subset is valid")
         };
         Fonts {
-            reg: load(include_bytes!("../assets/fonts/inter_400.ttf")),
             med: load(include_bytes!("../assets/fonts/inter_500.ttf")),
             semi: load(include_bytes!("../assets/fonts/inter_600.ttf")),
         }
@@ -490,17 +372,22 @@ fn blurred_bg(art: &DynamicImage, w: u32, h: u32) -> RgbaImage {
 
 // ---------- card ----------
 
-/// A track's pre-rendered card base (background + header). Cheap to clone per
-/// line, and safe to share between the render task and the sync loop.
+/// A track's pre-rendered Apple Music-style header banner (background +
+/// album-art thumbnail + title/artist) and accent colour. Built once when
+/// `!lyrics` starts live sync; the attachment itself is never swapped while
+/// lines change.
 pub struct LyricsCard {
     base: RgbaImage,
+    accent: u32,
 }
 
 impl LyricsCard {
-    /// Builds the static base card from album-art bytes and track metadata.
+    /// Builds the static banner image and accent colour from album-art bytes
+    /// and track metadata.
     pub fn new(art_bytes: &[u8], title: &str, artist: &str) -> Result<Self, String> {
         let art = image::load_from_memory(art_bytes)
             .map_err(|error| format!("could not decode album art: {error}"))?;
+        let accent = accent_color(&art);
         let fnt = fonts();
 
         let mut base = blurred_bg(&art, WIDTH, HEIGHT);
@@ -524,343 +411,40 @@ impl LyricsCard {
                 112.0,
                 WHITE,
                 -0.3,
-                None,
             );
         }
         let artist = single_line(artist);
         if !artist.is_empty() {
-            let (scale, fitted) = fit_text(&fnt.reg, 25.0, &artist, 0.0, HEADER_TEXT_WIDTH);
+            let (scale, fitted) = fit_text(&fnt.med, 25.0, &artist, 0.0, HEADER_TEXT_WIDTH);
             draw_text(
                 &mut base,
-                &fnt.reg,
+                &fnt.med,
                 scale,
                 &fitted,
                 HEADER_TEXT_X,
                 150.0,
                 DIM,
                 0.0,
-                None,
             );
         }
 
-        Ok(Self { base })
+        Ok(Self { base, accent })
     }
 
-    /// Paints one card frame: the lyric window around `index`, plus the
-    /// progress capsule and elapsed/total times.
-    fn frame_image(
-        &self,
-        lines: &[(Duration, String)],
-        index: Option<usize>,
-        position: Duration,
-        total: Option<Duration>,
-    ) -> RgbaImage {
-        let fnt = fonts();
-        let mut img = self.base.clone();
-        let cx = img.width() as f32 / 2.0;
-
-        // Lyric window: previous two, current, next two. Surrounding lines are
-        // dimmed; the current line is larger, bold white and drop-shadowed.
-        match index {
-            Some(i) => {
-                if let Some(line) = i.checked_sub(2).and_then(|j| lines.get(j)) {
-                    draw_lyric(&mut img, &fnt.med, 40.0, line, 270.0, cx, FAINT, 0.0, None);
-                }
-                if let Some(line) = i.checked_sub(1).and_then(|j| lines.get(j)) {
-                    draw_lyric(&mut img, &fnt.med, 46.0, line, 382.0, cx, DIM, 0.0, None);
-                }
-                if let Some(line) = lines.get(i) {
-                    draw_lyric(
-                        &mut img,
-                        &fnt.semi,
-                        62.0,
-                        line,
-                        502.0,
-                        cx,
-                        WHITE,
-                        -0.4,
-                        Some((0.0, 5.0, BLACK)),
-                    );
-                }
-                if let Some(line) = lines.get(i + 1) {
-                    draw_lyric(&mut img, &fnt.med, 46.0, line, 622.0, cx, DIM, 0.0, None);
-                }
-                if let Some(line) = lines.get(i + 2) {
-                    draw_lyric(&mut img, &fnt.med, 40.0, line, 734.0, cx, FAINT, 0.0, None);
-                }
-            }
-            // Intro: the opening lines are waiting, all dimmed.
-            None => {
-                if let Some(line) = lines.first() {
-                    draw_lyric(&mut img, &fnt.med, 46.0, line, 502.0, cx, DIM, 0.0, None);
-                }
-                if let Some(line) = lines.get(1) {
-                    draw_lyric(&mut img, &fnt.med, 46.0, line, 622.0, cx, DIM, 0.0, None);
-                }
-                if let Some(line) = lines.get(2) {
-                    draw_lyric(&mut img, &fnt.med, 40.0, line, 734.0, cx, FAINT, 0.0, None);
-                }
-            }
-        }
-
-        // Progress capsule + times below.
-        let left = 80.0;
-        let right = img.width() as f32 - 80.0;
-        let elapsed = fmt_time(position);
-        draw_text(
-            &mut img,
-            &fnt.reg,
-            PxScale::from(18.0),
-            &elapsed,
-            left,
-            858.0,
-            TIME,
-            0.0,
-            None,
-        );
-        if let Some(total) = total {
-            let secs = total.as_secs_f64().max(1.0);
-            let frac = (position.as_secs_f64() / secs).clamp(0.0, 1.0) as f32;
-            draw_progress(&mut img, left, 812.0, right, 4.0, frac, TRACK, WHITE);
-            let total = fmt_time(total);
-            draw_text_right(
-                &mut img,
-                &fnt.reg,
-                PxScale::from(18.0),
-                &total,
-                right,
-                858.0,
-                TIME,
-            );
-        }
-        img
-    }
-
-    /// Renders one frame of the card as JPEG bytes (used while paused and as
-    /// the fallback when animation cannot be built).
-    pub fn render(
-        &self,
-        lines: &[(Duration, String)],
-        index: Option<usize>,
-        position: Duration,
-        total: Option<Duration>,
-    ) -> Result<Vec<u8>, String> {
-        let img = self.frame_image(lines, index, position, total);
-        let rgb = DynamicImage::ImageRgba8(img).into_rgb8();
+    /// JPEG bytes for the static 1600x900 banner attachment.
+    pub fn banner_jpeg(&self) -> Result<Vec<u8>, String> {
+        let rgb = DynamicImage::ImageRgba8(self.base.clone()).into_rgb8();
         let mut out = Vec::new();
         JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY)
             .encode_image(&rgb)
-            .map_err(|error| format!("could not encode lyrics card: {error}"))?;
+            .map_err(|error| format!("could not encode lyrics banner: {error}"))?;
         Ok(out)
     }
 
-    /// Renders the whole upcoming lyric sequence as one animated WebP, with
-    /// frame 0 showing the line at `start_position` and each later line
-    /// appearing at its timestamp relative to it. The animation plays once and
-    /// then holds its final frame.
-    pub fn render_animation(
-        &self,
-        lines: &[(Duration, String)],
-        start_position: Duration,
-        total: Option<Duration>,
-    ) -> Result<Vec<u8>, String> {
-        let plan = animation_plan(lines, start_position);
-        let last_ts = plan.last().map_or(0, |(ts, _, _)| *ts);
-        let config = EncodingConfig::new_lossy(WEBP_QUALITY);
-        let options = EncoderOptions {
-            anim_params: AnimParams { loop_count: 1 },
-            color_mode: ColorMode::Rgb,
-            encoding_config: Some(config),
-            ..Default::default()
-        };
-        let mut encoder = Encoder::new_with_options((WIDTH, HEIGHT), options)
-            .map_err(|error| format!("could not start lyrics animation: {error}"))?;
-        for (ts_ms, index, position) in plan {
-            let img = self.frame_image(lines, index, position, total);
-            let rgb = DynamicImage::ImageRgba8(img).into_rgb8();
-            encoder
-                .add_frame(rgb.as_raw(), ts_ms)
-                .map_err(|error| format!("could not encode lyrics animation: {error}"))?;
-        }
-        let hold = millis(FINAL_FRAME_HOLD).min(i64::from(i32::MAX)) as i32;
-        let data = encoder
-            .finalize(last_ts.saturating_add(hold))
-            .map_err(|error| format!("could not finish lyrics animation: {error}"))?;
-        Ok(data.as_ref().to_vec())
+    /// Vibrant accent colour sampled from the album art, for the container.
+    pub fn accent(&self) -> u32 {
+        self.accent
     }
-}
-
-fn millis(duration: Duration) -> i64 {
-    duration.as_millis().min(i64::MAX as u128) as i64
-}
-
-/// Index of the line playing at `position`: the last line whose timestamp is
-/// at or before it. `None` while the intro hasn't reached the first line.
-fn line_index(lines: &[(Duration, String)], position: Duration) -> Option<usize> {
-    lines
-        .partition_point(|(at, _)| *at <= position)
-        .checked_sub(1)
-}
-
-/// Frames needed for an animation starting at `start_position`.
-pub fn animation_frame_count(lines: &[(Duration, String)], start_position: Duration) -> usize {
-    animation_plan(lines, start_position).len()
-}
-
-/// (offset from animation start in ms, line index, progress-bar position) for
-/// each distinct frame of the animation. Lines sharing a timestamp collapse to
-/// the last one (matching [`line_index`]).
-fn animation_plan(
-    lines: &[(Duration, String)],
-    start_position: Duration,
-) -> Vec<(i32, Option<usize>, Duration)> {
-    let start_index = line_index(lines, start_position);
-    let mut plan: Vec<(i64, Option<usize>, Duration)> = vec![(0, start_index, start_position)];
-    let mut cursor = match start_index {
-        Some(index) => index + 1,
-        None => 0,
-    };
-    while cursor < lines.len() {
-        let at = lines[cursor].0;
-        let mut last = cursor;
-        while last + 1 < lines.len() && lines[last + 1].0 == at {
-            last += 1;
-        }
-        if at > start_position {
-            let offset = millis(at - start_position);
-            let frame = (offset, Some(last), at);
-            if let Some(previous) = plan.last_mut() {
-                if offset <= previous.0 {
-                    // Millisecond rounding collided with the previous frame;
-                    // keep the later state at that timestamp.
-                    *previous = frame;
-                } else {
-                    plan.push(frame);
-                }
-            } else {
-                plan.push(frame);
-            }
-        }
-        cursor = last + 1;
-    }
-    plan.into_iter()
-        .map(|(ms, index, position)| (ms.clamp(0, i64::from(i32::MAX)) as i32, index, position))
-        .collect()
-}
-
-/// Shifts every frame transition of an animated WebP by `delta_ms` (positive
-/// delays, negative advances). Positive shifts extend the first frame's
-/// duration; negative shifts trim frame durations from the start (keeping each
-/// at least 1 ms), which fast-forwards past frames whose time has already
-/// passed while preserving the timing of all later frames. Returns `false` if
-/// the file is not an animated WebP or cannot absorb the shift.
-pub fn shift_animation_frames(webp: &mut [u8], delta_ms: i64) -> bool {
-    if webp.len() < 12 || &webp[..4] != b"RIFF" || &webp[8..12] != b"WEBP" {
-        return false;
-    }
-    // ANMF header: x(3), y(3), width-1(3), height-1(3), duration(3), flags(1),
-    // followed by the frame bitstream. Frames are collected in display order.
-    let mut durations: Vec<usize> = Vec::new();
-    let mut offset = 12usize;
-    while offset + 8 <= webp.len() {
-        let size = u32::from_le_bytes([
-            webp[offset + 4],
-            webp[offset + 5],
-            webp[offset + 6],
-            webp[offset + 7],
-        ]) as usize;
-        let data = offset + 8;
-        let Some(end) = data.checked_add(size) else {
-            return false;
-        };
-        if end > webp.len() {
-            return false;
-        }
-        if &webp[offset..offset + 4] == b"ANMF" {
-            if size < 16 {
-                return false;
-            }
-            durations.push(data + 12);
-        }
-        // Chunks are padded to an even size.
-        offset = end + (size & 1);
-    }
-    if durations.is_empty() {
-        return false;
-    }
-    let read_duration = |webp: &[u8], at: usize| -> i64 {
-        i64::from(webp[at]) | (i64::from(webp[at + 1]) << 8) | (i64::from(webp[at + 2]) << 16)
-    };
-    let write_duration = |webp: &mut [u8], at: usize, value: i64| {
-        webp[at] = value as u8;
-        webp[at + 1] = (value >> 8) as u8;
-        webp[at + 2] = (value >> 16) as u8;
-    };
-
-    if delta_ms >= 0 {
-        // Extend the first frame; spill into later frames if one duration
-        // would exceed the 24-bit field.
-        let mut remaining = delta_ms;
-        for &at in &durations {
-            let current = read_duration(webp, at);
-            let add = remaining.min(0x00ff_ffff - current);
-            if add > 0 {
-                write_duration(webp, at, current + add);
-                remaining -= add;
-            }
-            if remaining == 0 {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // Advancing: trim durations from the start, validating first so a failed
-    // shift leaves the file untouched.
-    let mut remaining = -delta_ms;
-    let trimmable: i64 = durations
-        .iter()
-        .map(|&at| read_duration(webp, at) - 1)
-        .sum();
-    if remaining > trimmable {
-        return false;
-    }
-    for &at in &durations {
-        let current = read_duration(webp, at);
-        let trim = remaining.min(current - 1);
-        if trim > 0 {
-            write_duration(webp, at, current - trim);
-            remaining -= trim;
-        }
-        if remaining == 0 {
-            break;
-        }
-    }
-    true
-}
-
-/// Draws one lyric line centered at `cx`, shrinking (then ellipsizing) to fit
-/// the card width.
-#[allow(clippy::too_many_arguments)]
-fn draw_lyric(
-    img: &mut RgbaImage,
-    font: &FontArc,
-    size: f32,
-    line: &(Duration, String),
-    baseline: f32,
-    cx: f32,
-    color: Rgba<u8>,
-    tracking: f32,
-    shadow: Option<(f32, f32, Rgba<u8>)>,
-) {
-    let text = single_line(&line.1);
-    if text.is_empty() {
-        return;
-    }
-    let (scale, fitted) = fit_text(font, size, &text, tracking, MAX_LINE_WIDTH);
-    draw_text_center(
-        img, font, scale, &fitted, cx, baseline, color, tracking, shadow,
-    );
 }
 
 #[cfg(test)]
@@ -879,114 +463,14 @@ mod tests {
     }
 
     #[test]
-    fn renders_jpeg_card_for_all_line_states() {
-        let card = LyricsCard::new(&sample_art(), "Bohemian Rhapsody", "Queen").unwrap();
-        let lines: Vec<(Duration, String)> = vec![
-            (Duration::from_secs(10), "Is this the real life?".to_owned()),
-            (Duration::from_secs(20), "Is this just fantasy?".to_owned()),
-            (Duration::from_secs(30), "Caught in a landslide".to_owned()),
-            (Duration::from_secs(40), "No escape from reality".to_owned()),
-            (Duration::from_secs(50), "Open your eyes".to_owned()),
-        ];
-        for index in [None, Some(0), Some(2), Some(4)] {
-            let jpeg = card
-                .render(
-                    &lines,
-                    index,
-                    Duration::from_secs(157),
-                    Some(Duration::from_secs(355)),
-                )
-                .unwrap();
-            assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "index {index:?} should be JPEG");
-            assert!(jpeg.len() > 5_000);
-        }
-        // Unknown duration still renders (no progress capsule).
-        assert!(
-            card.render(&lines, Some(1), Duration::from_secs(5), None)
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn renders_timed_webp_animation_and_shifts_first_frame() {
-        use webp_animation::Decoder;
-
-        let card = LyricsCard::new(&sample_art(), "Song", "Artist").unwrap();
-        let lines = vec![
-            (Duration::from_secs(10), "One".to_owned()),
-            (Duration::from_secs(13), "Two".to_owned()),
-            (Duration::from_secs(13), "Two B".to_owned()),
-            (Duration::from_secs(16), "Three".to_owned()),
-        ];
-        let start = Duration::from_secs(11);
-        let plan = animation_plan(&lines, start);
-        assert_eq!(
-            plan.iter()
-                .map(|(ts, index, _)| (*ts, *index))
-                .collect::<Vec<_>>(),
-            vec![(0, Some(0)), (2000, Some(2)), (5000, Some(3))]
-        );
-        assert_eq!(animation_frame_count(&lines, start), plan.len());
-
-        let webp = card
-            .render_animation(&lines, start, Some(Duration::from_secs(20)))
-            .unwrap();
-        assert_eq!(&webp[..4], b"RIFF");
-        assert_eq!(&webp[8..12], b"WEBP");
-        let timestamps: Vec<i32> = Decoder::new(&webp)
-            .unwrap()
-            .into_iter()
-            .map(|frame| frame.timestamp())
-            .collect();
-        assert_eq!(timestamps, vec![2000, 5000, 5000 + 60_000]);
-
-        let mut shifted = webp.clone();
-        assert!(shift_animation_frames(&mut shifted, -500));
-        let shifted_timestamps: Vec<i32> = Decoder::new(&shifted)
-            .unwrap()
-            .into_iter()
-            .map(|frame| frame.timestamp())
-            .collect();
-        assert_eq!(shifted_timestamps, vec![1500, 4500, 4500 + 60_000]);
-
-        assert!(shift_animation_frames(&mut shifted, -2000));
-        let fast_forward: Vec<i32> = Decoder::new(&shifted)
-            .unwrap()
-            .into_iter()
-            .map(|frame| frame.timestamp())
-            .collect();
-        // The first frame is clamped to 1 ms and the rest of the advance is
-        // taken from the second frame, keeping the final frame aligned.
-        assert_eq!(fast_forward, vec![1, 2500, 2500 + 60_000]);
-
-        let mut broken = webp;
-        assert!(!shift_animation_frames(&mut broken, -10_000_000));
-        assert!(!shift_animation_frames(&mut [0u8; 16], 100));
-    }
-
-    #[test]
-    fn long_lines_shrink_then_ellipsize() {
+    fn renders_banner_jpeg_and_accent_for_long_metadata() {
         let card =
             LyricsCard::new(&sample_art(), &"Very Long Title ".repeat(20), "Artist").unwrap();
-        let lines = vec![
-            (
-                Duration::from_secs(1),
-                "word ".repeat(120).trim().to_owned(),
-            ),
-            (
-                Duration::from_secs(2),
-                "a very long lyric line that still has to fit inside the card width somehow"
-                    .to_owned(),
-            ),
-        ];
-        let jpeg = card
-            .render(
-                &lines,
-                Some(0),
-                Duration::from_secs(1),
-                Some(Duration::from_secs(2)),
-            )
-            .unwrap();
+        let jpeg = card.banner_jpeg().unwrap();
         assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        assert!(jpeg.len() > 5_000);
+        // The sample has blue in it, so the accent should not fall back to the
+        // plain blurple panel colour.
+        assert_ne!(card.accent(), PANEL_COLOR);
     }
 }
