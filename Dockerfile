@@ -19,6 +19,7 @@ RUN apt-get update \
 # Note: mount only .../registry — /usr/local/cargo itself holds the cargo
 # binary in the rust image and must not be shadowed by the mount.
 COPY Cargo.toml Cargo.lock ./
+COPY assets ./assets
 COPY src ./src
 # COPY can preserve file mtimes older than what the previous build recorded
 # in the cache; touch the sources so cargo always rebuilds the fambot crate.
