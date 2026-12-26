@@ -60,6 +60,7 @@ fn bot_options() -> poise::FrameworkOptions<Arc<Data>, Error> {
             commands::music::stop(),
             commands::music::queue(),
             commands::music::volume(),
+            commands::controls::controls(),
         ],
         event_handler: |ctx, event| Box::pin(handle_events(ctx, event)),
         prefix_options: PrefixFrameworkOptions {
@@ -81,6 +82,20 @@ fn handle_events<'a>(
     event: &'a serenity_prelude::FullEvent,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
     Box::pin(async move {
+        // Control panel buttons: handle clicks on fambot's interactive
+        // now-playing panel (!controls). Everything else falls through.
+        if let serenity_prelude::FullEvent::InteractionCreate { interaction } = event
+            && let serenity_prelude::Interaction::Component(component) = interaction
+            && component
+                .data
+                .custom_id
+                .starts_with(commands::controls::ID_PREFIX)
+        {
+            commands::controls::handle_panel_click(ctx.serenity_context, ctx.user_data, component)
+                .await;
+            return Ok(());
+        }
+
         if let serenity_prelude::FullEvent::VoiceStateUpdate { new, .. } = event {
             let Some(guild_id) = new.guild_id else {
                 return Ok(());

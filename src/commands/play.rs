@@ -1,7 +1,11 @@
 use poise::{CreateReply, serenity_prelude::CreateEmbed};
 use songbird::input::{AudioStream, Input, LiveInput, YoutubeDl, core::io::MediaSource};
+use songbird::tracks::Track;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 
+use crate::commands::controls::TrackMeta;
 use crate::modals::{Context, Error};
 
 // Slash commands must be acknowledged within 3 seconds, but resolving the song
@@ -250,6 +254,19 @@ pub async fn play(
         None,
     );
 
+    // Attach metadata to the track so the control panel (!controls) can render
+    // title, thumbnail, duration and requester without separate bookkeeping.
+    let track = Track::new_with_data(
+        input,
+        Arc::new(TrackMeta {
+            title: title.clone(),
+            page_url: page_url.clone(),
+            thumbnail: image.clone(),
+            duration: result.duration.map(Duration::from_secs_f64),
+            requested_by: ctx.author().name.clone(),
+        }),
+    );
+
     // Hold the connection lock across join + enqueue so two concurrent plays
     // cannot interleave and orphan a track. songbird's built-in queue then
     // plays the new input immediately if nothing is playing, or after the
@@ -271,7 +288,7 @@ pub async fn play(
         channel_id = channel_id.get(),
         "joined voice channel"
     );
-    call_guard.enqueue_input(input).await;
+    call_guard.enqueue(track).await;
     let position = call_guard.queue().len();
     tracing::info!(guild_id = guild_id.get(), position, title = %title, "track queued");
     drop(call_guard);

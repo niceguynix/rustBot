@@ -16,7 +16,7 @@ fn log_ids(ctx: &Context<'_>) -> (u64, u64) {
 // as the bot, so bystanders elsewhere in the server cannot control playback.
 // TrackQueue is cloneable (it is an Arc over shared state), so it can be
 // handed out after the connection lock is released.
-async fn guild_queue(ctx: &Context<'_>) -> Result<TrackQueue, String> {
+pub(crate) async fn guild_queue(ctx: &Context<'_>) -> Result<TrackQueue, String> {
     let guild_id = ctx
         .guild_id()
         .ok_or_else(|| "This command only works in a server.".to_owned())?;
