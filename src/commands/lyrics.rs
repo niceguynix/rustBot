@@ -5,18 +5,19 @@
 //! on title alone, which is all we carry per track. When the record has LRC
 //! (timestamped) lyrics and the song is the current track, the current line is
 //! posted and a background task edits the message as each line changes —
-//! sleeping until the next line's timestamp, so the sync tracks the song
-//! closely. The task stops when the track changes, the queue drains, the ⏹
-//! button is clicked, or a new `!lyrics` replaces it.
+//! each edit is fired a measured Discord round-trip *before* the line's
+//! timestamp, so it lands on cue despite network latency. The task stops when
+//! the track changes, the queue drains, the ⏹ button is clicked, or a new
+//! `!lyrics` replaces it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use poise::serenity_prelude::{
     ChannelId, CreateEmbed, CreateEmbedFooter, CreateMessage, EditMessage, Http, MessageId,
 };
-use songbird::tracks::TrackHandle;
+use songbird::tracks::{PlayMode, TrackHandle};
 
 use crate::commands::controls::{self, TrackMeta, fmt_time};
 use crate::commands::music::guild_queue;
@@ -37,8 +38,13 @@ const MAX_POLL: Duration = Duration::from_secs(3);
 /// Shortest gap between sync checks (keeps polling alive during silent
 /// intros and pauses).
 const MIN_POLL: Duration = Duration::from_millis(500);
-/// Small grace past each line's timestamp before the message is edited.
-const LINE_GRACE: Duration = Duration::from_millis(200);
+/// Seed estimate of a Discord edit round-trip, before real measurements come
+/// in. The next edit is fired this much *before* a line's timestamp, so the
+/// edit lands on the boundary instead of after it.
+const EDIT_LATENCY_SEED: Duration = Duration::from_millis(250);
+/// Fire the pre-emptive edit this close to a line's timestamp; covers timing
+/// jitter and keeps the edit from landing too early when playback lags.
+const CLOSE_SLACK: Duration = Duration::from_millis(500);
 /// Plain-lyrics messages are capped below Discord's 2000-char message limit.
 const PLAIN_LIMIT: usize = 1900;
 /// Divider between the artist line and the lyrics body.
@@ -512,12 +518,13 @@ async fn live_lyrics(
     Ok(())
 }
 
-/// Keeps the synced-lyrics message current: sleeps until the next line's
-/// timestamp (capped at [`MAX_POLL`] so track changes, drains and stops are
-/// noticed quickly) and edits the message when the line changes. Stops when
-/// the track changes, the queue drains, the connection goes away, the stop
-/// flag is set, or the message itself disappears — the message's footer then
-/// notes the sync has ended.
+/// Keeps the synced-lyrics message current: each edit is fired a measured
+/// round-trip *before* the next line's timestamp (a moving average of recent
+/// edit times), so edits land on the boundary despite network latency, with
+/// polls capped at [`MAX_POLL`] so track changes, drains and stops are
+/// noticed quickly. Stops when the track changes, the queue drains, the
+/// connection goes away, the stop flag is set, or the message itself
+/// disappears — the message's footer then notes the sync has ended.
 #[allow(clippy::too_many_arguments)]
 async fn run_lyrics_sync(
     data: Arc<Data>,
@@ -537,17 +544,26 @@ async fn run_lyrics_sync(
     let mut total: Option<Duration> = None;
     let mut page_url: Option<String> = None;
 
+    // Moving average of recent edit round-trips: the next edit is fired this
+    // much *before* a line's timestamp, so it lands on the boundary instead
+    // of arriving after it.
+    let mut edit_latency = EDIT_LATENCY_SEED;
+
     loop {
-        // Sleep until the line after the rendered one should change, so the
-        // edit lands as close to the line boundary as possible.
-        let next_at = match rendered {
-            Some(index) => lines.get(index + 1).map(|(at, _)| *at),
-            None => lines.first().map(|(at, _)| *at),
+        // The line to show next: the one after the rendered one (or the first,
+        // while the intro is still running). Always a valid index or `None`.
+        let next_index = match rendered {
+            Some(index) => lines.get(index + 1).map(|_| index + 1),
+            None => (!lines.is_empty()).then_some(0),
         };
-        let wait = match next_at {
-            Some(at) => (at.saturating_sub(position) + LINE_GRACE).clamp(MIN_POLL, MAX_POLL),
-            None => MAX_POLL,
-        };
+        // Sleep until firing now would land the edit on the next line's
+        // timestamp; capped so track changes, drains and stops are noticed.
+        let target = next_index
+            .and_then(|index| lines.get(index))
+            .map_or(position + MAX_POLL, |(at, _)| {
+                at.saturating_sub(edit_latency)
+            });
+        let wait = target.saturating_sub(position).clamp(MIN_POLL, MAX_POLL);
         tokio::time::sleep(wait).await;
         if stop.load(Ordering::Relaxed) {
             return;
@@ -578,21 +594,38 @@ async fn run_lyrics_sync(
         total = meta.duration;
         page_url = Some(meta.page_url.clone());
 
-        let index = line_index(&lines, position);
-        if index == rendered {
+        // Never pre-fire while paused or stopped; the poll cadence keeps the
+        // checks above (track change, drain, stop) alive.
+        if !matches!(state.playing, PlayMode::Play) {
             continue;
         }
-        rendered = index;
+
+        // Fire once the edit will land on the next line's timestamp — or once
+        // playback has already passed it (buffering stall, seek).
+        let fire = next_index.is_none_or(|index| {
+            lines
+                .get(index)
+                .is_none_or(|(at, _)| position >= at.saturating_sub(edit_latency + CLOSE_SLACK))
+        });
+        let Some(mut show) = next_index.filter(|_| fire) else {
+            continue;
+        };
+        // If playback jumped ahead of the pre-fired line, show the true one.
+        show = line_index(&lines, position)
+            .filter(|true_index| *true_index > show)
+            .unwrap_or(show);
+        rendered = Some(show);
 
         let embed = lyrics_embed(
             &record,
             &lines,
-            index,
+            Some(show),
             position,
             total,
             page_url.as_deref(),
             true,
         );
+        let started = Instant::now();
         if let Err(error) = channel
             .edit_message(&http, message, EditMessage::new().embed(embed))
             .await
@@ -600,6 +633,11 @@ async fn run_lyrics_sync(
             tracing::warn!(%error, "could not update synced lyrics; stopping");
             return;
         }
+        // Refine the latency estimate from this round-trip (3:1 moving average).
+        edit_latency = (edit_latency * 3 + started.elapsed()) / 4;
+        edit_latency = edit_latency
+            .max(Duration::from_millis(50))
+            .min(Duration::from_secs(2));
     }
 
     // Reached only on a natural end (track changed, queue drained, connection
