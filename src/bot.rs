@@ -23,6 +23,7 @@ pub async fn create_bot(
         http_client,
         token: token.to_owned(),
         notify_channels: Default::default(),
+        pins: Default::default(),
     });
     let data_clone = data.clone();
 

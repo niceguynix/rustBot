@@ -25,7 +25,7 @@ pub struct TrackMeta {
 }
 
 /// Discord blurple — the panel's accent colour.
-const PANEL_COLOR: u32 = 0x5865F2;
+pub(crate) const PANEL_COLOR: u32 = 0x5865F2;
 /// Success green for the "queue finished" state.
 const DONE_COLOR: u32 = 0x57F287;
 /// Width of the progress bar in bar segments.
@@ -35,7 +35,7 @@ const BAR_SEGMENTS: usize = 14;
 /// interactions whose custom id does not start with it.
 pub const ID_PREFIX: &str = "fambot:";
 
-fn fmt_time(total: Duration) -> String {
+pub(crate) fn fmt_time(total: Duration) -> String {
     let secs = total.as_secs();
     let (hours, minutes, secs) = (secs / 3600, (secs / 60) % 60, secs % 60);
     if hours > 0 {

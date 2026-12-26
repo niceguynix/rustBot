@@ -3,6 +3,7 @@ use std::env::var;
 mod bot;
 mod commands;
 mod modals;
+mod track_events;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

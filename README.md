@@ -6,7 +6,7 @@ A small Discord bot for playing music in voice channels, written in **Rust**. It
 
 | Command | Behaviour |
 |---|---|
-| `!play <song>` | Resolves the song (search or direct URL) and joins your voice channel. Plays immediately if nothing is playing, otherwise queues it. Replies `🎶 Now playing: <url>` or `🎶 Queued at position N`, with a title/thumbnail embed. |
+| `!play <song>` | Resolves the song (search or direct URL) and joins your voice channel. Plays immediately if nothing is playing, otherwise queues it. Replies with a title/thumbnail embed (plus `🎶 Queued at position N` when it lands behind something); the track-start announcement below covers the "now playing" line. |
 | `!pause` | Pauses the current track. |
 | `!resume` | Resumes the current track. |
 | `!skip` | Skips the current track; the next queued track starts. |
@@ -16,6 +16,9 @@ A small Discord bot for playing music in voice channels, written in **Rust**. It
 | `!controls` | Posts an interactive **control panel**: title/thumbnail embed with a live progress bar, plus buttons for pause/resume, skip, stop, loop, volume ±10%, and close. Clicking a button performs the action and updates the panel in place. |
 | `!ping` (also `!test`) | Sends `pong bruh`. |
 
+- Every track start is announced as **`🎶 Now playing: <title>`** in the channel the music was played from, and a **pinned now-playing message** per server (title, thumbnail, duration, requester) is created on the first track, edited in place as tracks change, and deleted once the queue empties.
+- While something plays, the bot shows a **listening presence** (`Listening to 🎶 <title>`); it is cleared when the queue drains (or points at another server's track, since presence is bot-wide).
+- **Gapless-ish playback**: when a track's duration is known, the next track is preloaded 5 s before the current one ends, so the silence between tracks is near zero.
 - All music commands require the user to be **in the voice channel the bot is playing in** — `!ping` works from anywhere.
 - Control-panel buttons obey the same rule: only listeners in the bot's voice channel can click them (other clickers get an ephemeral notice only they can see).
 - `!play` has a **10-second per-user cooldown** (yt-dlp resolution is expensive).
@@ -62,8 +65,9 @@ git config core.hooksPath hooks
 2. **`!play`** (`src/commands/play.rs`): defers the slash interaction (Discord requires an ack within 3 s), resolves the song via songbird's `YoutubeDl` source (search or URL) for metadata, spawns `yt-dlp` and pipes its stdout into Songbird through a wrapper that watches the process exit status (so mid-stream failures get reported), joins your voice channel, and enqueues the audio into songbird's **built-in per-guild `TrackQueue`** (the `builtin-queue` feature) — it plays immediately if idle, or after the current track finishes. Replies with an edited deferred message carrying the embed.
 3. **Queue controls** (`src/commands/music.rs`): `pause`/`resume`/`skip`/`stop`/`queue`/`volume` fetch the guild's `TrackQueue` via `songbird.get(guild_id)` and act on it, after checking the caller is in the bot's voice channel (so bystanders can't control playback). Track state lives entirely inside songbird — the bot keeps no separate track map.
 4. **Control panel** (`src/commands/controls.rs`): `!controls` renders an embed + button rows from the current track's state (`TrackHandle::get_info`) and attached metadata (`TrackHandle::data`). Button clicks arrive as component interactions, are filtered by custom-id prefix in the event handler (`src/bot.rs`), act on the queue, and edit the panel message in place.
-5. **Auto-disconnect** (`src/bot.rs`): a Poise `event_handler` watches `VOICE_STATE_UPDATE`; when no humans remain in the bot's channel, it calls `songbird.remove(guild_id)` to disconnect and drop the queue.
-6. Intents: `non_privileged() | MESSAGE_CONTENT | GUILD_VOICE_STATES`.
+5. **Track lifecycle** (`src/track_events.rs`): every track carries songbird event handlers (attached *before* enqueue, so the first track is caught too) for `TrackEvent::Play`/`End`. On start: channel announcement, pinned-message refresh, listening presence. On end: once the queue has drained, pin deletion and presence cleanup. The handlers only spawn work onto the tokio runtime — songbird's event thread also advances the queue and must never block on HTTP.
+6. **Auto-disconnect** (`src/bot.rs`): a Poise `event_handler` watches `VOICE_STATE_UPDATE`; when no humans remain in the bot's channel, it calls `songbird.remove(guild_id)` to disconnect and drop the queue.
+7. Intents: `non_privileged() | MESSAGE_CONTENT | GUILD_VOICE_STATES`.
 
 ## Files
 
@@ -75,6 +79,7 @@ git config core.hooksPath hooks
 - `src/commands/controls.rs` — `!controls` panel, track metadata, button-click handling.
 - `src/commands/music.rs` — `!pause`, `!resume`, `!skip`, `!stop`, `!queue`, `!volume`.
 - `src/commands/test.rs` — `!ping`.
+- `src/track_events.rs` — track start/end observers: announcements, pinned now-playing message, listening presence.
 - `Dockerfile` — multi-stage build.
 - `hooks/pre-push` — rustfmt gate for pushes (`git config core.hooksPath hooks`).
 - `.dockerignore` / `.gitignore` — excludes `.git`, `.env`, logs, `target`.

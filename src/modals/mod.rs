@@ -2,6 +2,14 @@
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Context<'a> = poise::Context<'a, std::sync::Arc<Data>, Error>;
 
+/// A guild's pinned now-playing message, so it can be edited as tracks change
+/// (or deleted when the queue drains).
+#[derive(Clone, Copy)]
+pub struct PinInfo {
+    pub channel: poise::serenity_prelude::ChannelId,
+    pub message: poise::serenity_prelude::MessageId,
+}
+
 //Custom User Data Structure
 //
 // Playback state lives inside songbird: each guild's voice connection handler
@@ -25,4 +33,8 @@ pub struct Data {
             poise::serenity_prelude::ChannelId,
         >,
     >,
+    /// Per-guild pinned now-playing message (see [`PinInfo`]): created by the
+    /// track-start observer, edited on each track change, deleted on drain.
+    pub pins:
+        tokio::sync::Mutex<std::collections::HashMap<poise::serenity_prelude::GuildId, PinInfo>>,
 }

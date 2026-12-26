@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::commands::controls::TrackMeta;
 use crate::modals::{Context, Error};
+use crate::track_events;
 
 // Slash commands must be acknowledged within 3 seconds, but resolving the song
 // and joining the voice channel easily takes longer. Defer immediately; poise
@@ -254,9 +255,10 @@ pub async fn play(
         None,
     );
 
-    // Attach metadata to the track so the control panel (!controls) can render
-    // title, thumbnail, duration and requester without separate bookkeeping.
-    let track = Track::new_with_data(
+    // Attach metadata to the track so the control panel (!controls) and the
+    // track-start observers can render title, thumbnail, duration and requester
+    // without separate bookkeeping.
+    let mut track = Track::new_with_data(
         input,
         Arc::new(TrackMeta {
             title: title.clone(),
@@ -265,6 +267,16 @@ pub async fn play(
             duration: result.duration.map(Duration::from_secs_f64),
             requested_by: ctx.author().name.clone(),
         }),
+    );
+
+    // Observe the track's lifecycle (announce, pin, presence on start; cleanup
+    // on drain). Attached before enqueue: the first track of a session starts
+    // playing inside the enqueue call, so later attachment would miss it.
+    track_events::attach(
+        &mut track,
+        guild_id,
+        ctx.serenity_context().clone(),
+        data.clone(),
     );
 
     // Hold the connection lock across join + enqueue so two concurrent plays
@@ -288,20 +300,33 @@ pub async fn play(
         channel_id = channel_id.get(),
         "joined voice channel"
     );
-    call_guard.enqueue(track).await;
-    let position = call_guard.queue().len();
-    tracing::info!(guild_id = guild_id.get(), position, title = %title, "track queued");
-    drop(call_guard);
 
     // Remember the text channel for out-of-band notices about this guild's
-    // playback (track failures, auto-disconnect announcements).
+    // playback (track-start announcements, the pinned now-playing message,
+    // track failures, auto-disconnect notices). Set *before* enqueue: the
+    // first track's start observer reads this the moment playback begins.
     data.notify_channels
         .lock()
         .await
         .insert(guild_id, ctx.channel_id());
 
+    // Gapless playback: when the duration is known, songbird preloads the
+    // *next* track 5s before this one ends (its SongPreloader), shrinking the
+    // silence between tracks to near zero.
+    let preload = result
+        .duration
+        .map(Duration::from_secs_f64)
+        .map(|total| total.saturating_sub(Duration::from_secs(5)));
+    call_guard.enqueue_with_preload(track, preload);
+    let position = call_guard.queue().len();
+    tracing::info!(guild_id = guild_id.get(), position, title = %title, "track queued");
+    drop(call_guard);
+
+    // The first track's start announcement (track-start observer) lands a
+    // moment later, so the reply stays embed-only to avoid a duplicate
+    // "now playing" line. Queued tracks get a position notice instead.
     let content = if position <= 1 {
-        format!("🎶 Now playing: <{page_url}>")
+        String::new()
     } else {
         format!("🎶 Queued at position {position}: **{title}**")
     };
