@@ -25,8 +25,8 @@ use crate::commands::controls::fmt_time;
 const WIDTH: u32 = 1600;
 const HEIGHT: u32 = 900;
 /// JPEG quality for the encoded card. High enough to keep text crisp while
-/// staying a fraction of the size of a PNG.
-const JPEG_QUALITY: u8 = 90;
+/// keeping the payload small so clients fetch each new frame quickly.
+const JPEG_QUALITY: u8 = 82;
 /// Widest a lyric line may be before it is shrunk, then ellipsized.
 const MAX_LINE_WIDTH: f32 = 1360.0;
 /// Widest the header title/artist may be before they are shrunk.

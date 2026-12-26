@@ -52,6 +52,11 @@ const EDIT_LATENCY_SEED: Duration = Duration::from_millis(250);
 /// Fire the pre-emptive edit this close to a line's timestamp; covers timing
 /// jitter and keeps the edit from landing too early when playback lags.
 const CLOSE_SLACK: Duration = Duration::from_millis(500);
+/// Extra lead for image-card edits: once Discord accepts the new attachment,
+/// the client still needs a moment to fetch and decode it before the new line
+/// is actually visible, so card swaps are fired this much earlier than the
+/// measured API round-trip alone would require.
+const CARD_CLIENT_LEAD: Duration = Duration::from_millis(200);
 /// Plain-lyrics messages are capped below Discord's 2000-char message limit.
 const PLAIN_LIMIT: usize = 1900;
 /// Divider between the artist line and the lyrics body.
@@ -163,16 +168,27 @@ fn parse_lrc(lrc: &str) -> Vec<(Duration, String)> {
         let mut times: Vec<Duration> = vec![];
         // Consume leading `[...]` tags: timestamp tags parse into times;
         // metadata tags ([ar:...], [offset:...], ...) are handled or ignored.
-        while let Some(close) = rest.strip_prefix('[').and_then(|inner| inner.find(']')) {
-            let tag = &rest[1..1 + close];
-            if tag.len() >= 6 && tag[..6].eq_ignore_ascii_case("offset") {
-                if let Ok(ms) = tag[6..].trim().parse::<i64>() {
+        while let Some(inner) = rest.strip_prefix('[') {
+            let Some(close) = inner.find(']') else {
+                break;
+            };
+            let tag = &inner[..close];
+            if tag
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("offset"))
+            {
+                let value = tag
+                    .get(6..)
+                    .unwrap_or("")
+                    .trim_start_matches([':', '='])
+                    .trim();
+                if let Ok(ms) = value.parse::<i64>() {
                     offset_ms = ms;
                 }
             } else if let Some(seconds) = parse_lrc_tag(tag) {
                 times.push(seconds);
             }
-            rest = rest[close + 1..].trim_start();
+            rest = inner[close + 1..].trim_start();
         }
         let text = rest.trim();
         if text.is_empty() {
@@ -697,11 +713,17 @@ async fn run_lyrics_sync(
         };
         // Sleep until firing now would land the edit on the next line's
         // timestamp; capped so track changes, drains and stops are noticed.
+        // Image swaps get an extra CARD_CLIENT_LEAD for the client to load the
+        // new attachment so the new line still appears on cue.
+        let lead = edit_latency
+            + if card.is_some() {
+                CARD_CLIENT_LEAD
+            } else {
+                Duration::ZERO
+            };
         let target = next_index
             .and_then(|index| lines.get(index))
-            .map_or(position + MAX_POLL, |(at, _)| {
-                at.saturating_sub(edit_latency)
-            });
+            .map_or(position + MAX_POLL, |(at, _)| at.saturating_sub(lead));
         let wait = target.saturating_sub(position).clamp(MIN_POLL, MAX_POLL);
         tokio::time::sleep(wait).await;
         if stop.load(Ordering::Relaxed) {
@@ -744,7 +766,7 @@ async fn run_lyrics_sync(
         let fire = next_index.is_none_or(|index| {
             lines
                 .get(index)
-                .is_none_or(|(at, _)| position >= at.saturating_sub(edit_latency + CLOSE_SLACK))
+                .is_none_or(|(at, _)| position >= at.saturating_sub(lead + CLOSE_SLACK))
         });
         let Some(mut show) = next_index.filter(|_| fire) else {
             continue;
@@ -837,4 +859,48 @@ async fn run_lyrics_sync(
         EditMessage::new().embed(embed)
     };
     let _ = channel.edit_message(&http, message, edit).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_lrc_leaves_no_bracket_characters_in_lyrics() {
+        let lines = parse_lrc("[00:01.00]Hello\n[00:02.50]World\n");
+        assert_eq!(
+            lines,
+            vec![
+                (Duration::from_secs(1), "Hello".to_owned()),
+                (Duration::from_millis(2500), "World".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_lrc_handles_multi_tags_metadata_and_offset() {
+        let lrc = "[ar:Artist]\n[ti:Title]\n[offset:500]\n\
+                   [00:01.00][00:05.00]Chorus\n[00:03.00]Line\n";
+        let lines = parse_lrc(lrc);
+        assert_eq!(
+            lines,
+            vec![
+                (Duration::from_millis(500), "Chorus".to_owned()),
+                (Duration::from_millis(2500), "Line".to_owned()),
+                (Duration::from_millis(4500), "Chorus".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_lrc_skips_untimed_annotations_and_empty_lines() {
+        let lines = parse_lrc("[00:02.00]Sing\n[Chorus]\n[00:04.00][Verse 2]\n");
+        assert_eq!(lines, vec![(Duration::from_secs(2), "Sing".to_owned())]);
+    }
+
+    #[test]
+    fn parse_lrc_accepts_non_ascii_metadata_tags() {
+        let lines = parse_lrc("[日本語タグ]\n[00:03.00]歌\n");
+        assert_eq!(lines, vec![(Duration::from_secs(3), "歌".to_owned())]);
+    }
 }
