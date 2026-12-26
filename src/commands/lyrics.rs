@@ -4,9 +4,10 @@
 //! a descriptive `User-Agent` is required). Its `/api/search` endpoint matches
 //! on title alone, which is all we carry per track. When the record has LRC
 //! (timestamped) lyrics and the song is the current track, the current line is
-//! posted and a background task keeps editing the message as the song
-//! progresses; the task stops when the track changes, the queue drains, the
-//! ⏹ button is clicked, or a new `!lyrics` replaces it.
+//! posted and a background task edits the message as each line changes —
+//! sleeping until the next line's timestamp, so the sync tracks the song
+//! closely. The task stops when the track changes, the queue drains, the ⏹
+//! button is clicked, or a new `!lyrics` replaces it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,10 +31,18 @@ const USER_AGENT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " (https://github.com/niceguynix/rustBot)"
 );
-/// How often the synced-lyrics message is refreshed.
-const UPDATE_PERIOD: Duration = Duration::from_millis(10_000);
+/// Longest gap between sync checks: bounds how long a track change, queue
+/// drain or stop flag can go unnoticed.
+const MAX_POLL: Duration = Duration::from_secs(3);
+/// Shortest gap between sync checks (keeps polling alive during silent
+/// intros and pauses).
+const MIN_POLL: Duration = Duration::from_millis(500);
+/// Small grace past each line's timestamp before the message is edited.
+const LINE_GRACE: Duration = Duration::from_millis(200);
 /// Plain-lyrics messages are capped below Discord's 2000-char message limit.
 const PLAIN_LIMIT: usize = 1900;
+/// Divider between the artist line and the lyrics body.
+const DIVIDER: &str = "──────────────";
 
 /// One lrclib record, reduced to the fields we render.
 #[derive(Clone)]
@@ -126,19 +135,29 @@ fn clean_title(title: &str) -> String {
     cleaned
 }
 
-/// Parses LRC text into (timestamp, line) pairs, sorted by time. Lines with
-/// no valid timestamp are dropped; consecutive duplicates (from multi-tag
-/// lines like `[01:00][02:30]chorus`) are collapsed.
+/// Parses LRC text into (timestamp, line) pairs, sorted by time.
+///
+/// - Multi-tag lines (`[01:00][02:30]chorus`) produce one entry per tag, so
+///   every occurrence keeps its own time.
+/// - A global `[offset:±ms]` tag shifts all timestamps; per the LRC convention
+///   a positive offset makes lyrics appear *sooner*.
+/// - Exact duplicates (same time and text) are collapsed.
 fn parse_lrc(lrc: &str) -> Vec<(Duration, String)> {
+    let mut offset_ms: i64 = 0;
     let mut lines: Vec<(Duration, String)> = vec![];
     for raw in lrc.lines() {
         let mut rest = raw.trim();
-        let mut at: Option<Duration> = None;
-        // Consume leading `[mm:ss.xx]` tags; metadata tags ([ar:...] etc.) fail
-        // to parse and are ignored.
+        let mut times: Vec<Duration> = vec![];
+        // Consume leading `[...]` tags: timestamp tags parse into times;
+        // metadata tags ([ar:...], [offset:...], ...) are handled or ignored.
         while let Some(close) = rest.strip_prefix('[').and_then(|inner| inner.find(']')) {
-            if let Some(seconds) = parse_lrc_tag(&rest[1..1 + close]) {
-                at = Some(seconds);
+            let tag = &rest[1..1 + close];
+            if tag.len() >= 6 && tag[..6].eq_ignore_ascii_case("offset") {
+                if let Ok(ms) = tag[6..].trim().parse::<i64>() {
+                    offset_ms = ms;
+                }
+            } else if let Some(seconds) = parse_lrc_tag(tag) {
+                times.push(seconds);
             }
             rest = rest[close + 1..].trim_start();
         }
@@ -146,16 +165,32 @@ fn parse_lrc(lrc: &str) -> Vec<(Duration, String)> {
         if text.is_empty() {
             continue;
         }
-        if let Some(seconds) = at {
-            lines.push((seconds, text.to_owned()));
+        for at in times {
+            lines.push((at, text.to_owned()));
         }
     }
+
+    // Apply the global offset: positive shifts lyrics sooner (timestamps go
+    // earlier), negative shifts them later.
+    if offset_ms != 0 {
+        for (at, _) in &mut lines {
+            *at = if offset_ms > 0 {
+                at.saturating_sub(Duration::from_millis(offset_ms as u64))
+            } else {
+                *at + Duration::from_millis((-offset_ms) as u64)
+            };
+        }
+    }
+
     lines.sort_by_key(|(at, _)| *at);
 
-    // Collapse consecutive identical text (multi-tag lines).
+    // Collapse exact duplicates (same time and text), e.g. `[01:00][01:00]`.
     let mut deduped: Vec<(Duration, String)> = Vec::with_capacity(lines.len());
     for line in lines {
-        if deduped.last().is_none_or(|(_, last)| *last != line.1) {
+        if deduped
+            .last()
+            .is_none_or(|(last_at, last_text)| *last_at != line.0 || *last_text != line.1)
+        {
             deduped.push(line);
         }
     }
@@ -182,38 +217,70 @@ fn line_index(lines: &[(Duration, String)], position: Duration) -> Option<usize>
         .checked_sub(1)
 }
 
-/// The lyrics embed for the line at `index` plus the next two lines.
+/// The lyrics embed: artist, a divider, the lyric window around the current
+/// line (previous dimmed, current bold, next two plain), and a progress bar
+/// with elapsed/total time. `live` picks the footer ("updating live" vs the
+/// end-of-sync note).
 fn lyrics_embed(
     record: &LyricsRecord,
     lines: &[(Duration, String)],
-    index: usize,
+    index: Option<usize>,
     position: Duration,
+    total: Option<Duration>,
     page_url: Option<&str>,
+    live: bool,
 ) -> CreateEmbed {
     let mut description = String::new();
     if let Some(artist) = &record.artist_name {
-        description.push_str(&format!("{artist}\n"));
+        description.push_str(&format!("*{artist}*\n\n{DIVIDER}\n\n"));
     }
-    let window: Vec<&str> = lines[index..]
-        .iter()
-        .take(3)
-        .map(|(_, text)| text.as_str())
-        .collect();
-    if let Some((current, rest)) = window.split_first() {
-        description.push_str(&format!("**{current}**"));
-        for line in rest {
-            description.push_str(&format!("\n{line}"));
+
+    match index {
+        // Previous line (dimmed), current line (bold), next two lines.
+        Some(index) => {
+            if let Some((_, previous)) = index.checked_sub(1).and_then(|i| lines.get(i)) {
+                description.push_str(&format!("*{previous}*\n"));
+            }
+            if let Some((_, current)) = lines.get(index) {
+                description.push_str(&format!("**{current}**\n"));
+            }
+            for (_, text) in lines.get((index + 1)..).unwrap_or(&[]).iter().take(2) {
+                description.push_str(text);
+                description.push('\n');
+            }
+        }
+        // Intro: nothing has started yet — show the opening lines, all dimmed.
+        None => {
+            for (_, text) in lines.iter().take(3) {
+                description.push_str(&format!("*{text}*\n"));
+            }
+        }
+    }
+
+    // Progress line: bar + elapsed/total when the duration is known.
+    match total {
+        Some(total) => {
+            description.push_str(&format!(
+                "\n{}  `{} / {}`",
+                controls::progress_bar(position, total),
+                fmt_time(position),
+                fmt_time(total)
+            ));
+        }
+        None => {
+            description.push_str(&format!("\n`⏱ {}`", fmt_time(position)));
         }
     }
 
     let mut embed = CreateEmbed::new()
-        .title(&record.track_name)
+        .title(format!("🎤 {}", record.track_name))
         .description(description)
         .color(controls::PANEL_COLOR)
-        .footer(CreateEmbedFooter::new(format!(
-            "⏱ synced at {} — updating live",
-            fmt_time(position)
-        )));
+        .footer(CreateEmbedFooter::new(if live {
+            "🎤 lrclib.net · updating live"
+        } else {
+            "🎤 lrclib.net · sync ended"
+        }));
     if let Some(url) = page_url {
         embed = embed.url(url);
     }
@@ -287,7 +354,20 @@ pub async fn lyrics(
         }
     }
 
-    let Some(record) = records.into_iter().next() else {
+    // Pick the best record: for live sync, prefer one with timestamped lyrics
+    // (lrclib's ranking is loose), else the first non-instrumental match.
+    let record = if current.is_some() {
+        records
+            .iter()
+            .find(|r| !r.instrumental && r.synced_lyrics.is_some())
+            .cloned()
+    } else {
+        None
+    }
+    .or_else(|| records.iter().find(|r| !r.instrumental).cloned())
+    .or_else(|| records.first().cloned());
+
+    let Some(record) = record else {
         ctx.say(format!("🔍 No lyrics found for **{title}**."))
             .await?;
         return Ok(());
@@ -298,51 +378,77 @@ pub async fn lyrics(
         return Ok(());
     }
 
-    // Live sync needs the current track (to follow its position) and a server.
     let synced = record
         .synced_lyrics
         .as_deref()
         .map(parse_lrc)
         .filter(|lines| !lines.is_empty());
-    if let (Some(track), Some(lines)) = (&current, synced) {
+
+    // Live sync needs the current track (to follow its position) and a server.
+    if let (Some(track), Some(lines)) = (&current, synced.as_ref()) {
         let Some(guild_id) = guild_id else {
             ctx.say("This command only works in a server.").await?;
             return Ok(());
         };
-        live_lyrics(&ctx, &data, guild_id, track, &record, lines).await?;
+        live_lyrics(&ctx, &data, guild_id, track, &record, lines.clone()).await?;
         return Ok(());
     }
 
-    // No sync available (search mode, or no LRC record): post plain lyrics.
-    match record.plain_lyrics.as_deref() {
-        Some(plain) if !plain.trim().is_empty() => {
-            let mut description = plain.trim().to_owned();
-            if description.chars().count() > PLAIN_LIMIT {
+    // Plain lyrics: the record's plain text, or the synced lyrics with their
+    // timestamps stripped (better than refusing to show anything).
+    let plain = record
+        .plain_lyrics
+        .as_deref()
+        .filter(|plain| !plain.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            synced.as_ref().map(|lines| {
+                lines
+                    .iter()
+                    .map(|(_, text)| text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        });
+
+    match plain {
+        Some(text) => {
+            let mut description = String::new();
+            if let Some(artist) = &record.artist_name {
+                description.push_str(&format!("*{artist}*\n\n{DIVIDER}\n\n"));
+            }
+            let mut truncated = false;
+            if text.chars().count() > PLAIN_LIMIT {
                 // Cut at the last line break before the limit.
                 let mut cut = PLAIN_LIMIT;
-                for (index, ch) in description.char_indices().take(PLAIN_LIMIT) {
+                for (index, ch) in text.char_indices().take(PLAIN_LIMIT) {
                     if ch == '\n' {
                         cut = index;
                     }
                 }
-                description = format!("{}…", description.get(..cut).unwrap_or(&description));
-            }
-            if let Some(artist) = &record.artist_name {
-                description = format!("{artist}\n{description}");
+                description.push_str(&format!("{}…", text.get(..cut).unwrap_or(&text)));
+                truncated = true;
+            } else {
+                description.push_str(&text);
             }
             ctx.send(
                 poise::CreateReply::default().embed(
                     CreateEmbed::new()
-                        .title(&record.track_name)
+                        .title(format!("🎤 {}", record.track_name))
                         .description(description)
-                        .color(controls::PANEL_COLOR),
+                        .color(controls::PANEL_COLOR)
+                        .footer(CreateEmbedFooter::new(if truncated {
+                            "🎤 lrclib.net · lyrics truncated"
+                        } else {
+                            "🎤 lrclib.net"
+                        })),
                 ),
             )
             .await?;
         }
-        _ => {
+        None => {
             ctx.say(format!(
-                "Only time-synced lyrics exist for **{}** — play it and run `!lyrics` to follow along.",
+                "🔍 No readable lyrics found for **{}**.",
                 record.track_name
             ))
             .await?;
@@ -369,8 +475,16 @@ async fn live_lyrics(
 
     let meta = track.data::<TrackMeta>();
     let state = track.get_info().await?;
-    let index = line_index(&lines, state.position).unwrap_or(0);
-    let embed = lyrics_embed(record, &lines, index, state.position, Some(&meta.page_url));
+    let index = line_index(&lines, state.position);
+    let embed = lyrics_embed(
+        record,
+        &lines,
+        index,
+        state.position,
+        meta.duration,
+        Some(&meta.page_url),
+        true,
+    );
 
     let channel = ctx.channel_id();
     let message = channel
@@ -398,10 +512,12 @@ async fn live_lyrics(
     Ok(())
 }
 
-/// Keeps the synced-lyrics message current: every [`UPDATE_PERIOD`], follow
-/// the track's position and edit the message when the line changes. Stops when
+/// Keeps the synced-lyrics message current: sleeps until the next line's
+/// timestamp (capped at [`MAX_POLL`] so track changes, drains and stops are
+/// noticed quickly) and edits the message when the line changes. Stops when
 /// the track changes, the queue drains, the connection goes away, the stop
-/// flag is set, or the message itself disappears.
+/// flag is set, or the message itself disappears — the message's footer then
+/// notes the sync has ended.
 #[allow(clippy::too_many_arguments)]
 async fn run_lyrics_sync(
     data: Arc<Data>,
@@ -413,17 +529,33 @@ async fn run_lyrics_sync(
     stop: Arc<AtomicBool>,
     record: LyricsRecord,
     lines: Vec<(Duration, String)>,
-    start_index: usize,
+    start_index: Option<usize>,
 ) {
-    // The initial message already rendered this line; don't re-edit it.
-    let mut rendered = Some(start_index);
+    // The initial message already rendered this state; don't re-edit it.
+    let mut rendered = start_index;
+    let mut position = Duration::ZERO;
+    let mut total: Option<Duration> = None;
+    let mut page_url: Option<String> = None;
+
     loop {
-        tokio::time::sleep(UPDATE_PERIOD).await;
+        // Sleep until the line after the rendered one should change, so the
+        // edit lands as close to the line boundary as possible.
+        let next_at = match rendered {
+            Some(index) => lines.get(index + 1).map(|(at, _)| *at),
+            None => lines.first().map(|(at, _)| *at),
+        };
+        let wait = match next_at {
+            Some(at) => (at.saturating_sub(position) + LINE_GRACE).clamp(MIN_POLL, MAX_POLL),
+            None => MAX_POLL,
+        };
+        tokio::time::sleep(wait).await;
         if stop.load(Ordering::Relaxed) {
-            break;
+            return;
         }
 
         // The lyrics only make sense while their track is the current one.
+        // Breaking out of the loop below means a natural end (connection gone,
+        // queue drained, track changed); the footer is then annotated.
         let Some(call) = data.songbird.get(guild_id) else {
             break;
         };
@@ -441,22 +573,47 @@ async fn run_lyrics_sync(
         let Ok(state) = current.get_info().await else {
             break;
         };
-        let Some(index) = line_index(&lines, state.position) else {
-            continue;
-        };
-        if rendered == Some(index) {
+        position = state.position;
+        let meta = current.data::<TrackMeta>();
+        total = meta.duration;
+        page_url = Some(meta.page_url.clone());
+
+        let index = line_index(&lines, position);
+        if index == rendered {
             continue;
         }
-        rendered = Some(index);
+        rendered = index;
 
-        let meta = current.data::<TrackMeta>();
-        let embed = lyrics_embed(&record, &lines, index, state.position, Some(&meta.page_url));
+        let embed = lyrics_embed(
+            &record,
+            &lines,
+            index,
+            position,
+            total,
+            page_url.as_deref(),
+            true,
+        );
         if let Err(error) = channel
             .edit_message(&http, message, EditMessage::new().embed(embed))
             .await
         {
             tracing::warn!(%error, "could not update synced lyrics; stopping");
-            break;
+            return;
         }
     }
+
+    // Reached only on a natural end (track changed, queue drained, connection
+    // gone): mark the message so it doesn't look live anymore.
+    let embed = lyrics_embed(
+        &record,
+        &lines,
+        rendered,
+        position,
+        total,
+        page_url.as_deref(),
+        false,
+    );
+    let _ = channel
+        .edit_message(&http, message, EditMessage::new().embed(embed))
+        .await;
 }

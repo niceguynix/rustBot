@@ -46,7 +46,8 @@ pub(crate) fn fmt_time(total: Duration) -> String {
     }
 }
 
-fn progress_bar(position: Duration, total: Duration) -> String {
+/// The ▰▱ progress bar used by the panel and the synced-lyrics embed.
+pub(crate) fn progress_bar(position: Duration, total: Duration) -> String {
     let ratio = (position.as_secs_f64() / total.as_secs_f64().max(1.0)).clamp(0.0, 1.0);
     let filled = (ratio * BAR_SEGMENTS as f64).round() as usize;
     format!(
