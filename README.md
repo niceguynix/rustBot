@@ -14,7 +14,7 @@ A small Discord bot for playing music in voice channels, written in **Rust**. It
 | `!queue` | Reports how many tracks are still queued. |
 | `!volume <0-200>` | Sets the volume of the current track as a percentage (100 is normal; applies to the current track only). |
 | `!controls` | Posts an interactive **control panel**: title/thumbnail embed with a live progress bar, plus buttons for pause/resume, skip, stop, loop, volume ±10%, and close. Clicking a button performs the action and updates the panel in place. |
-| `!lyrics [song]` | Looks up lyrics on **lrclib.net** (free, no API key). For the current track with timestamped lyrics: posts a formatted window (artist, current line bold, next two, progress bar) and edits it in step with the song — each line changes on cue (⏹ button, a new `!lyrics`, or the track changing stops it). With a song name: plain-lyrics lookup for any song (timestamped-only lyrics get shown with times stripped). |
+| `!lyrics [song]` | Looks up lyrics on **lrclib.net** (free, no API key). For the current track with timestamped lyrics: posts an Apple Music-style **lyric card image** (blurred album-art backdrop, rounded art thumbnail, highlighted current line with surrounding lines, progress bar with times) and swaps the image attachment in step with the song — each line changes on cue, fired a measured round-trip before the line's timestamp. If the album art can't be fetched/rendered, it falls back to a formatted text embed. ⏹ button, a new `!lyrics`, or the track changing stops it. With a song name: plain-lyrics lookup for any song (timestamped-only lyrics get shown with times stripped). |
 | `!stats` | Session listening stats for the server: songs played, time listened, and top requesters. In-memory — resets on restart. |
 | `!ping` (also `!test`) | Sends `pong bruh`. |
 
@@ -36,6 +36,7 @@ The `Dockerfile` builds `fambot` as `/usr/local/bin/fambot` using a Rust multi-s
 - Creates a Python venv at `/opt/yt-dlp` with pinned `yt-dlp` (see `ARG YT_DLP_VERSION`) and `yt-dlp-ejs`.
 - Installs Deno (needed by `yt-dlp-ejs` for YouTube challenge solving).
 - Creates system user `fambot` (uid 10001); the binary runs as that user.
+- Lyric-card fonts (Inter 400/500/600 subsets, SIL OFL — see `assets/fonts/`) are compiled into the binary, so the runtime image needs no system fonts.
 
 ### Prerequisites
 

@@ -9,18 +9,25 @@
 //! timestamp, so it lands on cue despite network latency. The task stops when
 //! the track changes, the queue drains, the ⏹ button is clicked, or a new
 //! `!lyrics` replaces it.
+//!
+//! Live sync posts an Apple Music-style lyric card (see [`crate::lyrics_card`])
+//! rendered from the album art and swapped in place as an image attachment;
+//! if the art cannot be fetched/decoded or rendering fails, it falls back to
+//! the plain text embed.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use poise::serenity_prelude::{
-    ChannelId, CreateEmbed, CreateEmbedFooter, CreateMessage, EditMessage, Http, MessageId,
+    ChannelId, CreateAttachment, CreateEmbed, CreateEmbedFooter, CreateMessage, EditMessage, Http,
+    MessageId,
 };
 use songbird::tracks::{PlayMode, TrackHandle};
 
 use crate::commands::controls::{self, TrackMeta, fmt_time};
 use crate::commands::music::guild_queue;
+use crate::lyrics_card::LyricsCard;
 use crate::modals::{Context, Data, Error};
 
 /// lrclib.net base URL.
@@ -305,6 +312,97 @@ fn stop_button() -> Vec<poise::serenity_prelude::CreateActionRow> {
     ])]
 }
 
+/// Caption embed shown alongside the lyric card (and reused when the sync
+/// ends, with its footer changed). The card carries the lyrics, so this stays
+/// compact: linked title, artist, and the live/ended footer.
+fn card_embed(record: &LyricsRecord, page_url: Option<&str>, live: bool) -> CreateEmbed {
+    let mut embed = CreateEmbed::new()
+        .title(format!("🎤 {}", record.track_name))
+        .color(controls::PANEL_COLOR)
+        .footer(CreateEmbedFooter::new(if live {
+            "🎤 lrclib.net · updating live"
+        } else {
+            "🎤 lrclib.net · sync ended"
+        }));
+    if let Some(artist) = record
+        .artist_name
+        .as_deref()
+        .filter(|artist| !artist.trim().is_empty())
+    {
+        embed = embed.description(format!("*{artist}*"));
+    }
+    if let Some(url) = page_url {
+        embed = embed.url(url);
+    }
+    embed
+}
+
+/// Downloads the track's album art (if any) and pre-renders its card base.
+/// Returns `None` on any failure, so `!lyrics` can fall back to the text
+/// embed instead of failing the command.
+async fn build_card(
+    data: &Data,
+    meta: &TrackMeta,
+    record: &LyricsRecord,
+) -> Option<Arc<LyricsCard>> {
+    let Some(url) = meta.thumbnail.as_deref() else {
+        tracing::info!("track has no album art; using text lyrics");
+        return None;
+    };
+    let response = match data
+        .http_client
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            tracing::warn!(status = %response.status(), "album art download failed; using text lyrics");
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "album art download failed; using text lyrics");
+            return None;
+        }
+    };
+    let art = match response.bytes().await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(error) => {
+            tracing::warn!(%error, "could not read album art; using text lyrics");
+            return None;
+        }
+    };
+
+    let title = record.track_name.clone();
+    let artist = record.artist_name.clone().unwrap_or_default();
+    match tokio::task::spawn_blocking(move || LyricsCard::new(&art, &title, &artist)).await {
+        Ok(Ok(card)) => Some(Arc::new(card)),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not render lyrics card; using text lyrics");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "lyrics card task failed; using text lyrics");
+            None
+        }
+    }
+}
+
+/// Renders a card frame off the async runtime (glyph rasterization + JPEG
+/// encoding are CPU work).
+async fn render_card(
+    card: Arc<LyricsCard>,
+    lines: Vec<(Duration, String)>,
+    index: Option<usize>,
+    position: Duration,
+    total: Option<Duration>,
+) -> Result<Vec<u8>, String> {
+    tokio::task::spawn_blocking(move || card.render(&lines, index, position, total))
+        .await
+        .map_err(|error| format!("lyrics card task failed: {error}"))?
+}
+
 #[poise::command(slash_command, prefix_command)]
 pub async fn lyrics(
     ctx: Context<'_>,
@@ -482,23 +580,62 @@ async fn live_lyrics(
     let meta = track.data::<TrackMeta>();
     let state = track.get_info().await?;
     let index = line_index(&lines, state.position);
-    let embed = lyrics_embed(
-        record,
-        &lines,
-        index,
-        state.position,
-        meta.duration,
-        Some(&meta.page_url),
-        true,
-    );
+
+    // Prefer the Apple Music-style image card; any failure (missing or
+    // undecodable art, render/encode error) falls back to the text embed.
+    let initial = match build_card(data, &meta, record).await {
+        Some(card) => match render_card(
+            card.clone(),
+            lines.clone(),
+            index,
+            state.position,
+            meta.duration,
+        )
+        .await
+        {
+            Ok(jpeg) => Some((card, jpeg)),
+            Err(error) => {
+                tracing::warn!(%error, "could not render lyrics card; using text embed");
+                None
+            }
+        },
+        None => None,
+    };
 
     let channel = ctx.channel_id();
-    let message = channel
-        .send_message(
-            &ctx.serenity_context().http,
-            CreateMessage::new().embed(embed).components(stop_button()),
-        )
-        .await?;
+    let http = &ctx.serenity_context().http;
+    let (card, message_id) = match initial {
+        Some((card, jpeg)) => {
+            let message = channel
+                .send_message(
+                    http,
+                    CreateMessage::new()
+                        .embed(card_embed(record, Some(&meta.page_url), true))
+                        .components(stop_button())
+                        .add_file(CreateAttachment::bytes(jpeg, "lyrics.jpg")),
+                )
+                .await?;
+            (Some(card), message.id)
+        }
+        None => {
+            let embed = lyrics_embed(
+                record,
+                &lines,
+                index,
+                state.position,
+                meta.duration,
+                Some(&meta.page_url),
+                true,
+            );
+            let message = channel
+                .send_message(
+                    http,
+                    CreateMessage::new().embed(embed).components(stop_button()),
+                )
+                .await?;
+            (None, message.id)
+        }
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     data.lyrics.lock().await.insert(guild_id, stop.clone());
@@ -508,12 +645,13 @@ async fn live_lyrics(
         ctx.serenity_context().http.clone(),
         guild_id,
         channel,
-        message.id,
+        message_id,
         track.clone(),
         stop,
         record.clone(),
         lines,
         index,
+        card,
     ));
     Ok(())
 }
@@ -537,6 +675,7 @@ async fn run_lyrics_sync(
     record: LyricsRecord,
     lines: Vec<(Duration, String)>,
     start_index: Option<usize>,
+    mut card: Option<Arc<LyricsCard>>,
 ) {
     // The initial message already rendered this state; don't re-edit it.
     let mut rendered = start_index;
@@ -616,20 +755,59 @@ async fn run_lyrics_sync(
             .unwrap_or(show);
         rendered = Some(show);
 
-        let embed = lyrics_embed(
-            &record,
-            &lines,
-            Some(show),
-            position,
-            total,
-            page_url.as_deref(),
-            true,
-        );
+        // In card mode the edit swaps in a freshly rendered image attachment
+        // (the embed and stop button stay untouched); the timer starts before
+        // rendering so the measured round-trip — and thus the pre-fire lead —
+        // includes rasterization and image upload time.
         let started = Instant::now();
-        if let Err(error) = channel
-            .edit_message(&http, message, EditMessage::new().embed(embed))
-            .await
-        {
+        let result = if let Some(base) = card.clone() {
+            match render_card(base, lines.clone(), Some(show), position, total).await {
+                Ok(jpeg) => {
+                    channel
+                        .edit_message(
+                            &http,
+                            message,
+                            EditMessage::new()
+                                .new_attachment(CreateAttachment::bytes(jpeg, "lyrics.jpg")),
+                        )
+                        .await
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "lyrics card render failed; falling back to text lyrics");
+                    card = None;
+                    let embed = lyrics_embed(
+                        &record,
+                        &lines,
+                        Some(show),
+                        position,
+                        total,
+                        page_url.as_deref(),
+                        true,
+                    );
+                    channel
+                        .edit_message(
+                            &http,
+                            message,
+                            EditMessage::new().embed(embed).remove_all_attachments(),
+                        )
+                        .await
+                }
+            }
+        } else {
+            let embed = lyrics_embed(
+                &record,
+                &lines,
+                Some(show),
+                position,
+                total,
+                page_url.as_deref(),
+                true,
+            );
+            channel
+                .edit_message(&http, message, EditMessage::new().embed(embed))
+                .await
+        };
+        if let Err(error) = result {
             tracing::warn!(%error, "could not update synced lyrics; stopping");
             return;
         }
@@ -641,17 +819,22 @@ async fn run_lyrics_sync(
     }
 
     // Reached only on a natural end (track changed, queue drained, connection
-    // gone): mark the message so it doesn't look live anymore.
-    let embed = lyrics_embed(
-        &record,
-        &lines,
-        rendered,
-        position,
-        total,
-        page_url.as_deref(),
-        false,
-    );
-    let _ = channel
-        .edit_message(&http, message, EditMessage::new().embed(embed))
-        .await;
+    // gone): mark the message so it doesn't look live anymore. In card mode
+    // only the caption embed's footer changes, leaving the card attachment
+    // in place.
+    let edit = if card.is_some() {
+        EditMessage::new().embed(card_embed(&record, page_url.as_deref(), false))
+    } else {
+        let embed = lyrics_embed(
+            &record,
+            &lines,
+            rendered,
+            position,
+            total,
+            page_url.as_deref(),
+            false,
+        );
+        EditMessage::new().embed(embed)
+    };
+    let _ = channel.edit_message(&http, message, edit).await;
 }
