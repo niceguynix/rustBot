@@ -4,12 +4,19 @@
 //! The card is built in two steps so live sync stays cheap: [`LyricsCard::new`]
 //! decodes the album art and paints the static base (blurred/darkened art
 //! background, header with rounded thumbnail, title and artist), caching it
-//! for the whole track. [`LyricsCard::render`] then copies that base and draws
-//! only the lyric window and progress line before encoding a compact JPEG,
-//! which is swapped in place via message attachment edits.
+//! for the whole track. Each frame copies that base and draws only the lyric
+//! window and progress line.
 //!
-//! Rendering is pure Rust (`image` + `ab_glyph`) with Inter TTF subsets
-//! bundled under `assets/fonts/`, so the runtime container needs no fonts.
+//! Live sync uses [`LyricsCard::render_animation`]: the whole upcoming lyric
+//! sequence is encoded into one animated WebP (one frame per line, timed to
+//! the song), so Discord plays the line changes locally without replacing the
+//! attachment — and without the loading flash every attachment swap causes.
+//! [`LyricsCard::render`] produces a single static JPEG frame for pauses and
+//! fallbacks.
+//!
+//! Rendering is pure Rust (`image` + `ab_glyph` + `webp-animation`) with Inter
+//! TTF subsets bundled under `assets/fonts/`, so the runtime container needs
+//! no fonts.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -18,15 +25,21 @@ use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, Rgba, RgbaImage};
+use webp_animation::{AnimParams, ColorMode, Encoder, EncoderOptions, EncodingConfig};
 
 use crate::commands::controls::fmt_time;
 
 /// Card dimensions (16:9, matching what Discord displays inline).
 const WIDTH: u32 = 1600;
 const HEIGHT: u32 = 900;
-/// JPEG quality for the encoded card. High enough to keep text crisp while
-/// keeping the payload small so clients fetch each new frame quickly.
+/// JPEG quality for the static card (pauses and fallbacks).
 const JPEG_QUALITY: u8 = 82;
+/// Lossy WebP quality for the animated card.
+const WEBP_QUALITY: f32 = 82.0;
+/// How long the final animation frame is held before the animation ends. The
+/// client keeps the final frame on screen afterwards, so this only needs to
+/// cover any pause at the very end of the track.
+const FINAL_FRAME_HOLD: Duration = Duration::from_secs(60);
 /// Widest a lyric line may be before it is shrunk, then ellipsized.
 const MAX_LINE_WIDTH: f32 = 1360.0;
 /// Widest the header title/artist may be before they are shrunk.
@@ -533,15 +546,15 @@ impl LyricsCard {
         Ok(Self { base })
     }
 
-    /// Renders one frame of the card: the lyric window around `index`, plus
-    /// the progress capsule and elapsed/total times. Returns JPEG bytes.
-    pub fn render(
+    /// Paints one card frame: the lyric window around `index`, plus the
+    /// progress capsule and elapsed/total times.
+    fn frame_image(
         &self,
         lines: &[(Duration, String)],
         index: Option<usize>,
         position: Duration,
         total: Option<Duration>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> RgbaImage {
         let fnt = fonts();
         let mut img = self.base.clone();
         let cx = img.width() as f32 / 2.0;
@@ -620,7 +633,19 @@ impl LyricsCard {
                 TIME,
             );
         }
+        img
+    }
 
+    /// Renders one frame of the card as JPEG bytes (used while paused and as
+    /// the fallback when animation cannot be built).
+    pub fn render(
+        &self,
+        lines: &[(Duration, String)],
+        index: Option<usize>,
+        position: Duration,
+        total: Option<Duration>,
+    ) -> Result<Vec<u8>, String> {
+        let img = self.frame_image(lines, index, position, total);
         let rgb = DynamicImage::ImageRgba8(img).into_rgb8();
         let mut out = Vec::new();
         JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY)
@@ -628,6 +653,190 @@ impl LyricsCard {
             .map_err(|error| format!("could not encode lyrics card: {error}"))?;
         Ok(out)
     }
+
+    /// Renders the whole upcoming lyric sequence as one animated WebP, with
+    /// frame 0 showing the line at `start_position` and each later line
+    /// appearing at its timestamp relative to it. The animation plays once and
+    /// then holds its final frame.
+    pub fn render_animation(
+        &self,
+        lines: &[(Duration, String)],
+        start_position: Duration,
+        total: Option<Duration>,
+    ) -> Result<Vec<u8>, String> {
+        let plan = animation_plan(lines, start_position);
+        let last_ts = plan.last().map_or(0, |(ts, _, _)| *ts);
+        let config = EncodingConfig::new_lossy(WEBP_QUALITY);
+        let options = EncoderOptions {
+            anim_params: AnimParams { loop_count: 1 },
+            color_mode: ColorMode::Rgb,
+            encoding_config: Some(config),
+            ..Default::default()
+        };
+        let mut encoder = Encoder::new_with_options((WIDTH, HEIGHT), options)
+            .map_err(|error| format!("could not start lyrics animation: {error}"))?;
+        for (ts_ms, index, position) in plan {
+            let img = self.frame_image(lines, index, position, total);
+            let rgb = DynamicImage::ImageRgba8(img).into_rgb8();
+            encoder
+                .add_frame(rgb.as_raw(), ts_ms)
+                .map_err(|error| format!("could not encode lyrics animation: {error}"))?;
+        }
+        let hold = millis(FINAL_FRAME_HOLD).min(i64::from(i32::MAX)) as i32;
+        let data = encoder
+            .finalize(last_ts.saturating_add(hold))
+            .map_err(|error| format!("could not finish lyrics animation: {error}"))?;
+        Ok(data.as_ref().to_vec())
+    }
+}
+
+fn millis(duration: Duration) -> i64 {
+    duration.as_millis().min(i64::MAX as u128) as i64
+}
+
+/// Index of the line playing at `position`: the last line whose timestamp is
+/// at or before it. `None` while the intro hasn't reached the first line.
+fn line_index(lines: &[(Duration, String)], position: Duration) -> Option<usize> {
+    lines
+        .partition_point(|(at, _)| *at <= position)
+        .checked_sub(1)
+}
+
+/// Frames needed for an animation starting at `start_position`.
+pub fn animation_frame_count(lines: &[(Duration, String)], start_position: Duration) -> usize {
+    animation_plan(lines, start_position).len()
+}
+
+/// (offset from animation start in ms, line index, progress-bar position) for
+/// each distinct frame of the animation. Lines sharing a timestamp collapse to
+/// the last one (matching [`line_index`]).
+fn animation_plan(
+    lines: &[(Duration, String)],
+    start_position: Duration,
+) -> Vec<(i32, Option<usize>, Duration)> {
+    let start_index = line_index(lines, start_position);
+    let mut plan: Vec<(i64, Option<usize>, Duration)> = vec![(0, start_index, start_position)];
+    let mut cursor = match start_index {
+        Some(index) => index + 1,
+        None => 0,
+    };
+    while cursor < lines.len() {
+        let at = lines[cursor].0;
+        let mut last = cursor;
+        while last + 1 < lines.len() && lines[last + 1].0 == at {
+            last += 1;
+        }
+        if at > start_position {
+            let offset = millis(at - start_position);
+            let frame = (offset, Some(last), at);
+            if let Some(previous) = plan.last_mut() {
+                if offset <= previous.0 {
+                    // Millisecond rounding collided with the previous frame;
+                    // keep the later state at that timestamp.
+                    *previous = frame;
+                } else {
+                    plan.push(frame);
+                }
+            } else {
+                plan.push(frame);
+            }
+        }
+        cursor = last + 1;
+    }
+    plan.into_iter()
+        .map(|(ms, index, position)| (ms.clamp(0, i64::from(i32::MAX)) as i32, index, position))
+        .collect()
+}
+
+/// Shifts every frame transition of an animated WebP by `delta_ms` (positive
+/// delays, negative advances). Positive shifts extend the first frame's
+/// duration; negative shifts trim frame durations from the start (keeping each
+/// at least 1 ms), which fast-forwards past frames whose time has already
+/// passed while preserving the timing of all later frames. Returns `false` if
+/// the file is not an animated WebP or cannot absorb the shift.
+pub fn shift_animation_frames(webp: &mut [u8], delta_ms: i64) -> bool {
+    if webp.len() < 12 || &webp[..4] != b"RIFF" || &webp[8..12] != b"WEBP" {
+        return false;
+    }
+    // ANMF header: x(3), y(3), width-1(3), height-1(3), duration(3), flags(1),
+    // followed by the frame bitstream. Frames are collected in display order.
+    let mut durations: Vec<usize> = Vec::new();
+    let mut offset = 12usize;
+    while offset + 8 <= webp.len() {
+        let size = u32::from_le_bytes([
+            webp[offset + 4],
+            webp[offset + 5],
+            webp[offset + 6],
+            webp[offset + 7],
+        ]) as usize;
+        let data = offset + 8;
+        let Some(end) = data.checked_add(size) else {
+            return false;
+        };
+        if end > webp.len() {
+            return false;
+        }
+        if &webp[offset..offset + 4] == b"ANMF" {
+            if size < 16 {
+                return false;
+            }
+            durations.push(data + 12);
+        }
+        // Chunks are padded to an even size.
+        offset = end + (size & 1);
+    }
+    if durations.is_empty() {
+        return false;
+    }
+    let read_duration = |webp: &[u8], at: usize| -> i64 {
+        i64::from(webp[at]) | (i64::from(webp[at + 1]) << 8) | (i64::from(webp[at + 2]) << 16)
+    };
+    let write_duration = |webp: &mut [u8], at: usize, value: i64| {
+        webp[at] = value as u8;
+        webp[at + 1] = (value >> 8) as u8;
+        webp[at + 2] = (value >> 16) as u8;
+    };
+
+    if delta_ms >= 0 {
+        // Extend the first frame; spill into later frames if one duration
+        // would exceed the 24-bit field.
+        let mut remaining = delta_ms;
+        for &at in &durations {
+            let current = read_duration(webp, at);
+            let add = remaining.min(0x00ff_ffff - current);
+            if add > 0 {
+                write_duration(webp, at, current + add);
+                remaining -= add;
+            }
+            if remaining == 0 {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Advancing: trim durations from the start, validating first so a failed
+    // shift leaves the file untouched.
+    let mut remaining = -delta_ms;
+    let trimmable: i64 = durations
+        .iter()
+        .map(|&at| read_duration(webp, at) - 1)
+        .sum();
+    if remaining > trimmable {
+        return false;
+    }
+    for &at in &durations {
+        let current = read_duration(webp, at);
+        let trim = remaining.min(current - 1);
+        if trim > 0 {
+            write_duration(webp, at, current - trim);
+            remaining -= trim;
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    true
 }
 
 /// Draws one lyric line centered at `cx`, shrinking (then ellipsizing) to fit
@@ -696,6 +905,63 @@ mod tests {
             card.render(&lines, Some(1), Duration::from_secs(5), None)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn renders_timed_webp_animation_and_shifts_first_frame() {
+        use webp_animation::Decoder;
+
+        let card = LyricsCard::new(&sample_art(), "Song", "Artist").unwrap();
+        let lines = vec![
+            (Duration::from_secs(10), "One".to_owned()),
+            (Duration::from_secs(13), "Two".to_owned()),
+            (Duration::from_secs(13), "Two B".to_owned()),
+            (Duration::from_secs(16), "Three".to_owned()),
+        ];
+        let start = Duration::from_secs(11);
+        let plan = animation_plan(&lines, start);
+        assert_eq!(
+            plan.iter()
+                .map(|(ts, index, _)| (*ts, *index))
+                .collect::<Vec<_>>(),
+            vec![(0, Some(0)), (2000, Some(2)), (5000, Some(3))]
+        );
+        assert_eq!(animation_frame_count(&lines, start), plan.len());
+
+        let webp = card
+            .render_animation(&lines, start, Some(Duration::from_secs(20)))
+            .unwrap();
+        assert_eq!(&webp[..4], b"RIFF");
+        assert_eq!(&webp[8..12], b"WEBP");
+        let timestamps: Vec<i32> = Decoder::new(&webp)
+            .unwrap()
+            .into_iter()
+            .map(|frame| frame.timestamp())
+            .collect();
+        assert_eq!(timestamps, vec![2000, 5000, 5000 + 60_000]);
+
+        let mut shifted = webp.clone();
+        assert!(shift_animation_frames(&mut shifted, -500));
+        let shifted_timestamps: Vec<i32> = Decoder::new(&shifted)
+            .unwrap()
+            .into_iter()
+            .map(|frame| frame.timestamp())
+            .collect();
+        assert_eq!(shifted_timestamps, vec![1500, 4500, 4500 + 60_000]);
+
+        assert!(shift_animation_frames(&mut shifted, -2000));
+        let fast_forward: Vec<i32> = Decoder::new(&shifted)
+            .unwrap()
+            .into_iter()
+            .map(|frame| frame.timestamp())
+            .collect();
+        // The first frame is clamped to 1 ms and the rest of the advance is
+        // taken from the second frame, keeping the final frame aligned.
+        assert_eq!(fast_forward, vec![1, 2500, 2500 + 60_000]);
+
+        let mut broken = webp;
+        assert!(!shift_animation_frames(&mut broken, -10_000_000));
+        assert!(!shift_animation_frames(&mut [0u8; 16], 100));
     }
 
     #[test]

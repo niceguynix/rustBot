@@ -3,31 +3,31 @@
 //! Lyrics come from **lrclib.net**, a free open lyrics database (no API key;
 //! a descriptive `User-Agent` is required). Its `/api/search` endpoint matches
 //! on title alone, which is all we carry per track. When the record has LRC
-//! (timestamped) lyrics and the song is the current track, the current line is
-//! posted and a background task edits the message as each line changes —
-//! each edit is fired a measured Discord round-trip *before* the line's
-//! timestamp, so it lands on cue despite network latency. The task stops when
-//! the track changes, the queue drains, the ⏹ button is clicked, or a new
-//! `!lyrics` replaces it.
-//!
-//! Live sync posts an Apple Music-style lyric card (see [`crate::lyrics_card`])
-//! rendered from the album art and swapped in place as an image attachment;
-//! if the art cannot be fetched/decoded or rendering fails, it falls back to
-//! the plain text embed.
+//! (timestamped) lyrics and the song is the current track, live sync follows
+//! playback: the Apple Music-style lyric card (see [`crate::lyrics_card`]) is
+//! rendered from the album art as one animated WebP whose frames are timed to
+//! the lyric timestamps, so Discord changes lines locally with no attachment
+//! swap (and no loading flash) per line. Pauses freeze the card to a static
+//! frame and resuming rebuilds the animation from the current position; a
+//! background task watches for pauses, seeks, track changes, queue drain, the
+//! ⏹ button, or a new `!lyrics`, and falls back to the plain text embed with
+//! per-line edits if the image card cannot be fetched/decoded/rendered. Text
+//! sync fires each edit a measured Discord round-trip *before* the line's
+//! timestamp so it lands on cue despite network latency.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use poise::serenity_prelude::{
-    ChannelId, CreateAttachment, CreateEmbed, CreateEmbedFooter, CreateMessage, EditMessage, Http,
-    MessageId,
+    ChannelId, CreateAttachment, CreateEmbed, CreateEmbedFooter, CreateMessage, EditMessage,
+    GuildId, Http, MessageId,
 };
 use songbird::tracks::{PlayMode, TrackHandle};
 
 use crate::commands::controls::{self, TrackMeta, fmt_time};
 use crate::commands::music::guild_queue;
-use crate::lyrics_card::LyricsCard;
+use crate::lyrics_card::{self, LyricsCard};
 use crate::modals::{Context, Data, Error};
 
 /// lrclib.net base URL.
@@ -52,11 +52,29 @@ const EDIT_LATENCY_SEED: Duration = Duration::from_millis(250);
 /// Fire the pre-emptive edit this close to a line's timestamp; covers timing
 /// jitter and keeps the edit from landing too early when playback lags.
 const CLOSE_SLACK: Duration = Duration::from_millis(500);
-/// Extra lead for image-card edits: once Discord accepts the new attachment,
-/// the client still needs a moment to fetch and decode it before the new line
-/// is actually visible, so card swaps are fired this much earlier than the
-/// measured API round-trip alone would require.
-const CARD_CLIENT_LEAD: Duration = Duration::from_millis(200);
+/// Estimated time to render and lossy-WebP encode one animated card frame.
+/// Used to predict the animation's build time so its timeline lines up with
+/// the song; if building takes longer, every frame is shifted earlier.
+const ANIMATION_FRAME_ESTIMATE: Duration = Duration::from_millis(22);
+/// One-off setup overhead added to the animation build-time estimate.
+const ANIMATION_SETUP_ESTIMATE: Duration = Duration::from_millis(40);
+/// Guessed delay from finishing the animation render (upload start) to the
+/// client starting playback, for the first upload. Covers the upload
+/// round-trip plus the client fetch/decode; later uploads use the measured
+/// upload time plus [`ANIMATION_FETCH_LEAD`].
+const ANIMATION_CLIENT_LEAD_SEED: Duration = Duration::from_millis(450);
+/// Portion of the client lead attributed to fetching the attachment after
+/// Discord has accepted the upload.
+const ANIMATION_FETCH_LEAD: Duration = Duration::from_millis(120);
+/// Playback drift from real time that triggers re-timing the animation.
+const ANIMATION_DRIFT_LIMIT: Duration = Duration::from_millis(1500);
+/// Poll cadence while an animation is playing: the attachment no longer
+/// changes per line, so polls only watch for pause/resume, seeks, stops and
+/// track changes.
+const ANIMATION_POLL: Duration = Duration::from_millis(500);
+/// Upper bound on the animated WebP upload (well under Discord's base 10 MB
+/// attachment limit). Pathologically long lyric sheets fall back to text.
+const MAX_ANIMATION_BYTES: usize = 8 * 1024 * 1024;
 /// Plain-lyrics messages are capped below Discord's 2000-char message limit.
 const PLAIN_LIMIT: usize = 1900;
 /// Divider between the artist line and the lyrics body.
@@ -358,10 +376,10 @@ fn card_embed(record: &LyricsRecord, page_url: Option<&str>, live: bool) -> Crea
 /// embed instead of failing the command.
 async fn build_card(
     data: &Data,
-    meta: &TrackMeta,
+    thumbnail: Option<&str>,
     record: &LyricsRecord,
 ) -> Option<Arc<LyricsCard>> {
-    let Some(url) = meta.thumbnail.as_deref() else {
+    let Some(url) = thumbnail else {
         tracing::info!("track has no album art; using text lyrics");
         return None;
     };
@@ -405,8 +423,8 @@ async fn build_card(
     }
 }
 
-/// Renders a card frame off the async runtime (glyph rasterization + JPEG
-/// encoding are CPU work).
+/// Renders a static card frame off the async runtime (glyph rasterization +
+/// JPEG encoding are CPU work).
 async fn render_card(
     card: Arc<LyricsCard>,
     lines: Vec<(Duration, String)>,
@@ -417,6 +435,75 @@ async fn render_card(
     tokio::task::spawn_blocking(move || card.render(&lines, index, position, total))
         .await
         .map_err(|error| format!("lyrics card task failed: {error}"))?
+}
+
+/// Builds the full animated card off the async runtime and aligns its
+/// timeline with the song. `sampled_at`/`sampled_position` are the player's
+/// wall-clock reading and song position when playback was sampled.
+async fn build_card_animation(
+    card: Arc<LyricsCard>,
+    lines: &[(Duration, String)],
+    total: Option<Duration>,
+    sampled_at: Instant,
+    sampled_position: Duration,
+    client_lead: Duration,
+) -> Result<Vec<u8>, String> {
+    let frames = lyrics_card::animation_frame_count(lines, sampled_position).max(1);
+    let estimate = ANIMATION_SETUP_ESTIMATE + ANIMATION_FRAME_ESTIMATE * frames as u32;
+    let timeline_start = sampled_position + estimate + client_lead;
+    let lines = lines.to_vec();
+    let mut bytes =
+        tokio::task::spawn_blocking(move || card.render_animation(&lines, timeline_start, total))
+            .await
+            .map_err(|error| format!("lyrics animation task failed: {error}"))??;
+
+    // If rendering ran long, the song has already moved past `timeline_start`
+    // — shift every frame earlier to compensate. If it finished early, wait
+    // out the estimate so the upload starts right on `timeline_start`.
+    let elapsed = sampled_at.elapsed();
+    if elapsed > estimate {
+        let overrun = elapsed - estimate;
+        if !lyrics_card::shift_animation_frames(&mut bytes, -(overrun.as_millis() as i64)) {
+            tracing::warn!("could not align lyrics animation timing");
+        }
+    } else {
+        tokio::time::sleep(estimate - elapsed).await;
+    }
+    if bytes.len() > MAX_ANIMATION_BYTES {
+        return Err(format!(
+            "lyrics animation is too large ({} bytes)",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The player clock reading at one instant, used to detect drift between the
+/// playing animation and the song (buffering stalls, seeks, loop restarts).
+#[derive(Clone, Copy)]
+struct PlaybackAnchor {
+    sampled_at: Instant,
+    sampled_position: Duration,
+}
+
+/// Swaps the message's attachment in place, returning the upload round-trip.
+async fn swap_attachment(
+    http: &Http,
+    channel: ChannelId,
+    message: MessageId,
+    bytes: Vec<u8>,
+    filename: &str,
+) -> Result<Duration, String> {
+    let started = Instant::now();
+    channel
+        .edit_message(
+            http,
+            message,
+            EditMessage::new().new_attachment(CreateAttachment::bytes(bytes, filename)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(started.elapsed())
 }
 
 #[poise::command(slash_command, prefix_command)]
@@ -578,12 +665,12 @@ pub async fn lyrics(
 }
 
 /// Posts the synced-lyrics message for the current track and spawns the task
-/// that keeps it edited as the song progresses. Replaces any previous live
+/// that keeps it in sync as the song progresses. Replaces any previous live
 /// lyrics for the guild.
 async fn live_lyrics(
     ctx: &Context<'_>,
     data: &std::sync::Arc<Data>,
-    guild_id: poise::serenity_prelude::GuildId,
+    guild_id: GuildId,
     track: &TrackHandle,
     record: &LyricsRecord,
     lines: Vec<(Duration, String)>,
@@ -593,54 +680,88 @@ async fn live_lyrics(
         old.store(true, Ordering::Relaxed);
     }
 
-    let meta = track.data::<TrackMeta>();
-    let state = track.get_info().await?;
-    let index = line_index(&lines, state.position);
+    let (thumbnail, page_url, total) = {
+        let meta = track.data::<TrackMeta>();
+        (meta.thumbnail.clone(), meta.page_url.clone(), meta.duration)
+    };
 
     // Prefer the Apple Music-style image card; any failure (missing or
     // undecodable art, render/encode error) falls back to the text embed.
-    let initial = match build_card(data, &meta, record).await {
-        Some(card) => match render_card(
+    let card = build_card(data, thumbnail.as_deref(), record).await;
+
+    // Sample playback after any art download/base rendering so the card starts
+    // at the position the song is at now.
+    let state = track.get_info().await?;
+    let sampled_at = Instant::now();
+    let position = state.position;
+    let index = line_index(&lines, position);
+    let playing = matches!(state.playing, PlayMode::Play);
+
+    let initial = match card {
+        Some(card) if playing => match build_card_animation(
             card.clone(),
-            lines.clone(),
-            index,
-            state.position,
-            meta.duration,
+            &lines,
+            total,
+            sampled_at,
+            position,
+            ANIMATION_CLIENT_LEAD_SEED,
         )
         .await
         {
-            Ok(jpeg) => Some((card, jpeg)),
+            Ok(bytes) => Some((card, bytes, true)),
             Err(error) => {
-                tracing::warn!(%error, "could not render lyrics card; using text embed");
+                tracing::warn!(%error, "could not render lyrics animation; using text embed");
                 None
             }
         },
+        Some(card) => {
+            match render_card(card.clone(), lines.clone(), index, position, total).await {
+                Ok(jpeg) => Some((card, jpeg, false)),
+                Err(error) => {
+                    tracing::warn!(%error, "could not render lyrics card; using text embed");
+                    None
+                }
+            }
+        }
         None => None,
     };
 
     let channel = ctx.channel_id();
     let http = &ctx.serenity_context().http;
-    let (card, message_id) = match initial {
-        Some((card, jpeg)) => {
+    let (card, message_id, anim_active, client_lead) = match initial {
+        Some((card, bytes, animated)) => {
+            let filename = if animated {
+                "lyrics.webp"
+            } else {
+                "lyrics.jpg"
+            };
+            let started = Instant::now();
             let message = channel
                 .send_message(
                     http,
                     CreateMessage::new()
-                        .embed(card_embed(record, Some(&meta.page_url), true))
+                        .embed(card_embed(record, Some(&page_url), true))
                         .components(stop_button())
-                        .add_file(CreateAttachment::bytes(jpeg, "lyrics.jpg")),
+                        .add_file(CreateAttachment::bytes(bytes, filename)),
                 )
                 .await?;
-            (Some(card), message.id)
+            let upload_rtt = started.elapsed();
+            let lead = if animated {
+                (upload_rtt + ANIMATION_FETCH_LEAD)
+                    .clamp(Duration::from_millis(50), Duration::from_secs(2))
+            } else {
+                ANIMATION_CLIENT_LEAD_SEED
+            };
+            (Some(card), message.id, animated, lead)
         }
         None => {
             let embed = lyrics_embed(
                 record,
                 &lines,
                 index,
-                state.position,
-                meta.duration,
-                Some(&meta.page_url),
+                position,
+                total,
+                Some(&page_url),
                 true,
             );
             let message = channel
@@ -649,41 +770,358 @@ async fn live_lyrics(
                     CreateMessage::new().embed(embed).components(stop_button()),
                 )
                 .await?;
-            (None, message.id)
+            (None, message.id, false, ANIMATION_CLIENT_LEAD_SEED)
         }
     };
 
     let stop = Arc::new(AtomicBool::new(false));
     data.lyrics.lock().await.insert(guild_id, stop.clone());
 
-    tokio::spawn(run_lyrics_sync(
-        data.clone(),
-        ctx.serenity_context().http.clone(),
-        guild_id,
-        channel,
-        message_id,
-        track.clone(),
-        stop,
-        record.clone(),
-        lines,
-        index,
-        card,
-    ));
+    if let Some(card) = card {
+        tokio::spawn(run_card_sync(
+            data.clone(),
+            ctx.serenity_context().http.clone(),
+            guild_id,
+            channel,
+            message_id,
+            track.clone(),
+            stop,
+            record.clone(),
+            lines,
+            card,
+            PlaybackAnchor {
+                sampled_at,
+                sampled_position: position,
+            },
+            anim_active,
+            client_lead,
+            page_url,
+            total,
+        ));
+    } else {
+        tokio::spawn(run_text_sync(
+            data.clone(),
+            ctx.serenity_context().http.clone(),
+            guild_id,
+            channel,
+            message_id,
+            track.clone(),
+            stop,
+            record.clone(),
+            lines,
+            index,
+        ));
+    }
     Ok(())
 }
 
-/// Keeps the synced-lyrics message current: each edit is fired a measured
-/// round-trip *before* the next line's timestamp (a moving average of recent
-/// edit times), so edits land on the boundary despite network latency, with
-/// polls capped at [`MAX_POLL`] so track changes, drains and stops are
+/// Keeps a live lyrics card in sync without swapping the attachment every
+/// line: the message carries one animated WebP timed to the song. Polls watch
+/// for pauses (freeze to a static frame), resumes/drift/seeks (rebuild and
+/// swap once) and the natural end conditions (footer + freeze).
+#[allow(clippy::too_many_arguments)]
+async fn run_card_sync(
+    data: Arc<Data>,
+    http: Arc<Http>,
+    guild_id: GuildId,
+    channel: ChannelId,
+    message: MessageId,
+    track: TrackHandle,
+    stop: Arc<AtomicBool>,
+    record: LyricsRecord,
+    lines: Vec<(Duration, String)>,
+    card: Arc<LyricsCard>,
+    mut anchor: PlaybackAnchor,
+    mut anim_active: bool,
+    mut client_lead: Duration,
+    initial_page_url: String,
+    initial_total: Option<Duration>,
+) {
+    let mut position = anchor.sampled_position;
+    let mut total = initial_total;
+    let mut page_url = Some(initial_page_url);
+
+    loop {
+        tokio::time::sleep(ANIMATION_POLL).await;
+        if stop.load(Ordering::Relaxed) {
+            // Freeze the animation at the current line so a stopped sync does
+            // not keep advancing.
+            if anim_active {
+                let frozen_position = track
+                    .get_info()
+                    .await
+                    .map_or(position, |state| state.position);
+                let index = line_index(&lines, frozen_position);
+                match render_card(card.clone(), lines.clone(), index, frozen_position, total).await
+                {
+                    Ok(jpeg) => {
+                        let _ = swap_attachment(&http, channel, message, jpeg, "lyrics.jpg").await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not freeze lyrics card on stop");
+                    }
+                }
+            }
+            return;
+        }
+
+        // The lyrics only make sense while their track is the current one.
+        // Breaking out below means a natural end (connection gone, queue
+        // drained, track changed).
+        let Some(call) = data.songbird.get(guild_id) else {
+            break;
+        };
+        let queue = {
+            let guard = call.lock().await;
+            guard.queue().clone()
+        };
+        let Some(current) = queue.current() else {
+            break;
+        };
+        if current.uuid() != track.uuid() {
+            break;
+        }
+        let Ok(state) = current.get_info().await else {
+            break;
+        };
+        position = state.position;
+        {
+            let meta = current.data::<TrackMeta>();
+            total = meta.duration;
+            page_url = Some(meta.page_url.clone());
+        }
+
+        if !matches!(state.playing, PlayMode::Play) {
+            if anim_active {
+                let index = line_index(&lines, position);
+                match render_card(card.clone(), lines.clone(), index, position, total).await {
+                    Ok(jpeg) => {
+                        if let Err(error) =
+                            swap_attachment(&http, channel, message, jpeg, "lyrics.jpg").await
+                        {
+                            tracing::warn!(
+                                %error,
+                                "could not freeze lyrics card while paused; stopping"
+                            );
+                            return;
+                        }
+                        anim_active = false;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "lyrics card render failed; using text embed");
+                        fall_back_to_text(
+                            &data,
+                            &http,
+                            guild_id,
+                            channel,
+                            message,
+                            &track,
+                            stop,
+                            &record,
+                            &lines,
+                            index,
+                            position,
+                            total,
+                            page_url.as_deref(),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if !anim_active {
+            // Resumed after a pause (or started paused): build a fresh
+            // animation from the current position and swap it in once.
+            let sampled_at = Instant::now();
+            let index = line_index(&lines, position);
+            match build_card_animation(
+                card.clone(),
+                &lines,
+                total,
+                sampled_at,
+                position,
+                client_lead,
+            )
+            .await
+            {
+                Ok(bytes) => {
+                    match swap_attachment(&http, channel, message, bytes, "lyrics.webp").await {
+                        Ok(rtt) => {
+                            client_lead = (rtt + ANIMATION_FETCH_LEAD)
+                                .clamp(Duration::from_millis(50), Duration::from_secs(2));
+                            anim_active = true;
+                            anchor = PlaybackAnchor {
+                                sampled_at,
+                                sampled_position: position,
+                            };
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "could not update synced lyrics; stopping");
+                            return;
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "lyrics animation failed; using text embed");
+                    fall_back_to_text(
+                        &data,
+                        &http,
+                        guild_id,
+                        channel,
+                        message,
+                        &track,
+                        stop,
+                        &record,
+                        &lines,
+                        index,
+                        position,
+                        total,
+                        page_url.as_deref(),
+                    )
+                    .await;
+                    return;
+                }
+            }
+            continue;
+        }
+
+        // Detect playback drifting from real time (buffering stall, seek, loop
+        // restart). Only re-time when the displayed line actually differs, to
+        // avoid swapping near line boundaries for tiny differences.
+        let expected = anchor.sampled_position + anchor.sampled_at.elapsed();
+        if expected.abs_diff(position) > ANIMATION_DRIFT_LIMIT
+            && line_index(&lines, expected) != line_index(&lines, position)
+        {
+            let sampled_at = Instant::now();
+            let index = line_index(&lines, position);
+            match build_card_animation(
+                card.clone(),
+                &lines,
+                total,
+                sampled_at,
+                position,
+                client_lead,
+            )
+            .await
+            {
+                Ok(bytes) => {
+                    match swap_attachment(&http, channel, message, bytes, "lyrics.webp").await {
+                        Ok(rtt) => {
+                            client_lead = (rtt + ANIMATION_FETCH_LEAD)
+                                .clamp(Duration::from_millis(50), Duration::from_secs(2));
+                            anchor = PlaybackAnchor {
+                                sampled_at,
+                                sampled_position: position,
+                            };
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "could not update synced lyrics; stopping");
+                            return;
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "lyrics animation failed; using text embed");
+                    fall_back_to_text(
+                        &data,
+                        &http,
+                        guild_id,
+                        channel,
+                        message,
+                        &track,
+                        stop,
+                        &record,
+                        &lines,
+                        index,
+                        position,
+                        total,
+                        page_url.as_deref(),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+    }
+
+    // Natural end: mark the message ended and freeze any running animation on
+    // the last line so it stops advancing.
+    let mut edit = EditMessage::new().embed(card_embed(&record, page_url.as_deref(), false));
+    if anim_active {
+        let index = line_index(&lines, position);
+        match render_card(card.clone(), lines.clone(), index, position, total).await {
+            Ok(jpeg) => {
+                edit = edit.new_attachment(CreateAttachment::bytes(jpeg, "lyrics.jpg"));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not freeze lyrics card at sync end");
+            }
+        }
+    }
+    let _ = channel.edit_message(&http, message, edit).await;
+}
+
+/// Switches a live lyrics message from the image card back to the text embed
+/// and continues syncing with per-line text edits (used if card rendering
+/// fails mid-sync).
+#[allow(clippy::too_many_arguments)]
+async fn fall_back_to_text(
+    data: &Arc<Data>,
+    http: &Arc<Http>,
+    guild_id: GuildId,
+    channel: ChannelId,
+    message: MessageId,
+    track: &TrackHandle,
+    stop: Arc<AtomicBool>,
+    record: &LyricsRecord,
+    lines: &[(Duration, String)],
+    index: Option<usize>,
+    position: Duration,
+    total: Option<Duration>,
+    page_url: Option<&str>,
+) {
+    let embed = lyrics_embed(record, lines, index, position, total, page_url, true);
+    if let Err(error) = channel
+        .edit_message(
+            http,
+            message,
+            EditMessage::new().embed(embed).remove_all_attachments(),
+        )
+        .await
+    {
+        tracing::warn!(%error, "could not switch lyrics to text embed");
+        return;
+    }
+    run_text_sync(
+        data.clone(),
+        http.clone(),
+        guild_id,
+        channel,
+        message,
+        track.clone(),
+        stop,
+        record.clone(),
+        lines.to_vec(),
+        index,
+    )
+    .await;
+}
+
+/// Keeps the plain-text synced-lyrics message current: each edit is fired a
+/// measured round-trip *before* the next line's timestamp (a moving average of
+/// recent edit times), so edits land on the boundary despite network latency,
+/// with polls capped at [`MAX_POLL`] so track changes, drains and stops are
 /// noticed quickly. Stops when the track changes, the queue drains, the
 /// connection goes away, the stop flag is set, or the message itself
 /// disappears — the message's footer then notes the sync has ended.
 #[allow(clippy::too_many_arguments)]
-async fn run_lyrics_sync(
+async fn run_text_sync(
     data: Arc<Data>,
     http: Arc<Http>,
-    guild_id: poise::serenity_prelude::GuildId,
+    guild_id: GuildId,
     channel: ChannelId,
     message: MessageId,
     track: TrackHandle,
@@ -691,7 +1129,6 @@ async fn run_lyrics_sync(
     record: LyricsRecord,
     lines: Vec<(Duration, String)>,
     start_index: Option<usize>,
-    mut card: Option<Arc<LyricsCard>>,
 ) {
     // The initial message already rendered this state; don't re-edit it.
     let mut rendered = start_index;
@@ -713,17 +1150,11 @@ async fn run_lyrics_sync(
         };
         // Sleep until firing now would land the edit on the next line's
         // timestamp; capped so track changes, drains and stops are noticed.
-        // Image swaps get an extra CARD_CLIENT_LEAD for the client to load the
-        // new attachment so the new line still appears on cue.
-        let lead = edit_latency
-            + if card.is_some() {
-                CARD_CLIENT_LEAD
-            } else {
-                Duration::ZERO
-            };
         let target = next_index
             .and_then(|index| lines.get(index))
-            .map_or(position + MAX_POLL, |(at, _)| at.saturating_sub(lead));
+            .map_or(position + MAX_POLL, |(at, _)| {
+                at.saturating_sub(edit_latency)
+            });
         let wait = target.saturating_sub(position).clamp(MIN_POLL, MAX_POLL);
         tokio::time::sleep(wait).await;
         if stop.load(Ordering::Relaxed) {
@@ -766,7 +1197,7 @@ async fn run_lyrics_sync(
         let fire = next_index.is_none_or(|index| {
             lines
                 .get(index)
-                .is_none_or(|(at, _)| position >= at.saturating_sub(lead + CLOSE_SLACK))
+                .is_none_or(|(at, _)| position >= at.saturating_sub(edit_latency + CLOSE_SLACK))
         });
         let Some(mut show) = next_index.filter(|_| fire) else {
             continue;
@@ -777,59 +1208,20 @@ async fn run_lyrics_sync(
             .unwrap_or(show);
         rendered = Some(show);
 
-        // In card mode the edit swaps in a freshly rendered image attachment
-        // (the embed and stop button stay untouched); the timer starts before
-        // rendering so the measured round-trip — and thus the pre-fire lead —
-        // includes rasterization and image upload time.
         let started = Instant::now();
-        let result = if let Some(base) = card.clone() {
-            match render_card(base, lines.clone(), Some(show), position, total).await {
-                Ok(jpeg) => {
-                    channel
-                        .edit_message(
-                            &http,
-                            message,
-                            EditMessage::new()
-                                .new_attachment(CreateAttachment::bytes(jpeg, "lyrics.jpg")),
-                        )
-                        .await
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "lyrics card render failed; falling back to text lyrics");
-                    card = None;
-                    let embed = lyrics_embed(
-                        &record,
-                        &lines,
-                        Some(show),
-                        position,
-                        total,
-                        page_url.as_deref(),
-                        true,
-                    );
-                    channel
-                        .edit_message(
-                            &http,
-                            message,
-                            EditMessage::new().embed(embed).remove_all_attachments(),
-                        )
-                        .await
-                }
-            }
-        } else {
-            let embed = lyrics_embed(
-                &record,
-                &lines,
-                Some(show),
-                position,
-                total,
-                page_url.as_deref(),
-                true,
-            );
-            channel
-                .edit_message(&http, message, EditMessage::new().embed(embed))
-                .await
-        };
-        if let Err(error) = result {
+        let embed = lyrics_embed(
+            &record,
+            &lines,
+            Some(show),
+            position,
+            total,
+            page_url.as_deref(),
+            true,
+        );
+        if let Err(error) = channel
+            .edit_message(&http, message, EditMessage::new().embed(embed))
+            .await
+        {
             tracing::warn!(%error, "could not update synced lyrics; stopping");
             return;
         }
@@ -841,24 +1233,19 @@ async fn run_lyrics_sync(
     }
 
     // Reached only on a natural end (track changed, queue drained, connection
-    // gone): mark the message so it doesn't look live anymore. In card mode
-    // only the caption embed's footer changes, leaving the card attachment
-    // in place.
-    let edit = if card.is_some() {
-        EditMessage::new().embed(card_embed(&record, page_url.as_deref(), false))
-    } else {
-        let embed = lyrics_embed(
-            &record,
-            &lines,
-            rendered,
-            position,
-            total,
-            page_url.as_deref(),
-            false,
-        );
-        EditMessage::new().embed(embed)
-    };
-    let _ = channel.edit_message(&http, message, edit).await;
+    // gone): mark the message so it doesn't look live anymore.
+    let embed = lyrics_embed(
+        &record,
+        &lines,
+        rendered,
+        position,
+        total,
+        page_url.as_deref(),
+        false,
+    );
+    let _ = channel
+        .edit_message(&http, message, EditMessage::new().embed(embed))
+        .await;
 }
 
 #[cfg(test)]
