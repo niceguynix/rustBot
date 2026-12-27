@@ -2,7 +2,6 @@ use std::env::var;
 
 mod bot;
 mod commands;
-mod lyrics_card;
 mod modals;
 mod track_events;
 mod ytdlp;
