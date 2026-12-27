@@ -129,14 +129,14 @@ fn palette_from_art(bytes: &[u8]) -> Option<[u32; 3]> {
 }
 
 fn darken_color(color: u32, amount: f32) -> u32 {
-    let channel = |shift| (((color >> shift) & 255) as f32 * amount) as u32;
+    let channel = |shift: u32| (((color >> shift) & 255u32) as f32 * amount) as u32;
     (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
 fn gradient_banner(colors: [u32; 3]) -> Vec<u8> {
     const WIDTH: u32 = 960;
     const HEIGHT: u32 = 104;
-    let channel = |color: u32, shift| ((color >> shift) & 255) as f32;
+    let channel = |color: u32, shift: u32| ((color >> shift) & 255u32) as f32;
     let image = ImageBuffer::from_fn(WIDTH, HEIGHT, |x, y| {
         let t = x as f32 / (WIDTH - 1) as f32;
         let (left, right, local_t) = if t < 0.58 {
@@ -723,6 +723,7 @@ async fn live_lyrics(
         total,
         page_url,
     ));
+    Ok(())
 }
 
 /// Keeps the palette-themed text embed current. Each edit is fired a measured
