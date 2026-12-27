@@ -1,37 +1,47 @@
-//! Apple Music-style lyric card artwork, rendered in-process by `!lyrics`.
+//! Apple Music-style lyric cards, rendered in-process and posted as an image
+//! attachment by `!lyrics`.
 //!
-//! Live sync posts a native Discord Components V2 container: the lyric lines,
-//! progress and stop button are native components that Discord edits in place
-//! (no attachment swap, no loading flicker, and always current after a channel
-//! remount). The container is topped by a static 1600x900 header banner
-//! rendered here from the album art — blurred/darkened art backdrop, rounded
-//! album-art thumbnail, title and artist — plus an accent colour sampled from
-//! the art. The banner and accent never change during a song, so the message's
-//! per-line edits only touch text components.
+//! The card is built in two steps so live sync stays cheap: [`LyricsCard::new`]
+//! decodes the album art and paints the static base (blurred/darkened art
+//! background, header with rounded thumbnail, title and artist), caching it
+//! for the whole track. Each frame copies that base and draws only the lyric
+//! window and progress line.
+//!
+//! Live sync renders one static JPEG frame per lyric line. Each frame is
+//! uploaded one line ahead and referenced from the live message, so switching
+//! lines never replaces an attachment and a channel/screen remount always
+//! shows the current line.
 //!
 //! Rendering is pure Rust (`image` + `ab_glyph`) with Inter TTF subsets
 //! bundled under `assets/fonts/`, so the runtime container needs no fonts.
 
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, Rgba, RgbaImage};
 
-use crate::commands::controls::PANEL_COLOR;
+use crate::commands::controls::fmt_time;
 
-/// Banner dimensions (16:9, matching the Apple Music-style card).
+/// Card dimensions (16:9, matching what Discord displays inline).
 const WIDTH: u32 = 1600;
 const HEIGHT: u32 = 900;
-/// JPEG quality for the banner attachment.
+/// JPEG quality for the card frames.
 const JPEG_QUALITY: u8 = 82;
+/// Widest a lyric line may be before it is shrunk, then ellipsized.
+const MAX_LINE_WIDTH: f32 = 1360.0;
 /// Widest the header title/artist may be before they are shrunk.
 const HEADER_TEXT_X: f32 = 200.0;
 const HEADER_TEXT_WIDTH: f32 = 1320.0;
 
 const WHITE: Rgba<u8> = Rgba([255, 255, 255, 255]);
+const BLACK: Rgba<u8> = Rgba([0, 0, 0, 255]);
 const DIM: Rgba<u8> = Rgba([0xb2, 0xb9, 0xc4, 255]);
+const FAINT: Rgba<u8> = Rgba([0x74, 0x7c, 0x8a, 255]);
+const TRACK: Rgba<u8> = Rgba([0x44, 0x4b, 0x5a, 255]);
+const TIME: Rgba<u8> = Rgba([0xc3, 0xc9, 0xd4, 255]);
 
 fn rgb(r: u8, g: u8, b: u8) -> Rgba<u8> {
     Rgba([r, g, b, 255])
@@ -146,6 +156,78 @@ fn rr_cov(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
     (0.5 - d).clamp(0.0, 1.0)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn rr_fill(
+    img: &mut RgbaImage,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    r: f32,
+    color: Rgba<u8>,
+    alpha: f32,
+) {
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    let ix0 = ((x0.floor() as i32) - 1).max(0) as u32;
+    let ix1 = ((x1.ceil() as i32) + 1).min(iw) as u32;
+    let iy0 = ((y0.floor() as i32) - 1).max(0) as u32;
+    let iy1 = ((y1.ceil() as i32) + 1).min(ih) as u32;
+    for yy in iy0..iy1 {
+        for xx in ix0..ix1 {
+            let cov = rr_cov(xx as f32, yy as f32, x0, y0, x1, y1, r) * alpha;
+            if cov > 0.0 {
+                blend_pixel(img, xx as i64, yy as i64, color, cov);
+            }
+        }
+    }
+}
+
+fn circle(img: &mut RgbaImage, cx: f32, cy: f32, r: f32, color: Rgba<u8>) {
+    let rad = (r + 1.5) as i32;
+    for dy in -rad..=rad {
+        for dx in -rad..=rad {
+            let d = ((dx * dx + dy * dy) as f32).sqrt();
+            let cov = (r + 0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_pixel(
+                    img,
+                    (cx + dx as f32) as i64,
+                    (cy + dy as f32) as i64,
+                    color,
+                    cov,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_progress(
+    img: &mut RgbaImage,
+    x0: f32,
+    y: f32,
+    x1: f32,
+    h: f32,
+    frac: f32,
+    track: Rgba<u8>,
+    fill: Rgba<u8>,
+) {
+    rr_fill(img, x0, y - h / 2.0, x1, y + h / 2.0, h / 2.0, track, 1.0);
+    let fw = ((x1 - x0) * frac.clamp(0.0, 1.0)).max(h);
+    rr_fill(
+        img,
+        x0,
+        y - h / 2.0,
+        x0 + fw,
+        y + h / 2.0,
+        h / 2.0,
+        fill,
+        1.0,
+    );
+    circle(img, x0 + fw, y, h * 0.9, fill);
+}
+
 fn paste_art_rounded(img: &mut RgbaImage, art: &DynamicImage, x0: f32, y0: f32, size: f32, r: f32) {
     let s = size as u32;
     let tile = art.resize_to_fill(s, s, FilterType::Lanczos3).to_rgba8();
@@ -258,8 +340,71 @@ fn draw_text(
     baseline: f32,
     color: Rgba<u8>,
     tracking: f32,
+    shadow: Option<(f32, f32, Rgba<u8>)>,
 ) {
+    if let Some((sx, sy, sc)) = shadow {
+        glyph_pass(
+            img,
+            font,
+            scale,
+            text,
+            x + sx,
+            baseline + sy,
+            sc,
+            tracking,
+            0.7,
+        );
+    }
     glyph_pass(img, font, scale, text, x, baseline, color, tracking, 1.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_center(
+    img: &mut RgbaImage,
+    font: &FontArc,
+    scale: PxScale,
+    text: &str,
+    cx: f32,
+    baseline: f32,
+    color: Rgba<u8>,
+    tracking: f32,
+    shadow: Option<(f32, f32, Rgba<u8>)>,
+) {
+    let w = text_width(font, scale, text, tracking);
+    draw_text(
+        img,
+        font,
+        scale,
+        text,
+        cx - w / 2.0,
+        baseline,
+        color,
+        tracking,
+        shadow,
+    );
+}
+
+fn draw_text_right(
+    img: &mut RgbaImage,
+    font: &FontArc,
+    scale: PxScale,
+    text: &str,
+    right: f32,
+    baseline: f32,
+    color: Rgba<u8>,
+) {
+    let w = text_width(font, scale, text, 0.0);
+    draw_text(
+        img,
+        font,
+        scale,
+        text,
+        right - w,
+        baseline,
+        color,
+        0.0,
+        None,
+    );
 }
 
 /// Fits `text` into `max_width`: shrinks the scale (down to 60% of `base`,
@@ -301,48 +446,10 @@ fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Picks a vibrant accent colour from the album art for the container bar.
-/// Near-black/near-white pixels are ignored and saturated pixels weighted
-/// more; very dark averages are lifted so the accent stays visible on dark
-/// Discord containers.
-fn accent_color(art: &DynamicImage) -> u32 {
-    let tile = art.resize_to_fill(24, 24, FilterType::Triangle).to_rgb8();
-    let mut sum = [0.0_f64; 3];
-    let mut weight_sum = 0.0;
-    for p in tile.pixels() {
-        let [r, g, b] = p.0.map(f64::from);
-        let max = r.max(g).max(b);
-        let min = r.min(g).min(b);
-        if max < 12.0 || min > 245.0 {
-            continue;
-        }
-        let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
-        let weight = 1.0 + 4.0 * sat;
-        sum[0] += r * weight;
-        sum[1] += g * weight;
-        sum[2] += b * weight;
-        weight_sum += weight;
-    }
-    if weight_sum == 0.0 {
-        return PANEL_COLOR;
-    }
-    let mut rgb = [
-        sum[0] / weight_sum,
-        sum[1] / weight_sum,
-        sum[2] / weight_sum,
-    ];
-    let peak = rgb[0].max(rgb[1]).max(rgb[2]);
-    if peak > 0.0 && peak < 150.0 {
-        let scale = 150.0 / peak;
-        rgb = rgb.map(|channel| (channel * scale).min(255.0));
-    }
-    let [r, g, b] = rgb.map(|channel| channel.round().clamp(0.0, 255.0) as u32);
-    (r << 16) | (g << 8) | b
-}
-
 // ---------- fonts ----------
 
 struct Fonts {
+    reg: FontArc,
     med: FontArc,
     semi: FontArc,
 }
@@ -355,6 +462,7 @@ fn fonts() -> &'static Fonts {
             FontArc::try_from_slice(bytes).expect("bundled Inter font subset is valid")
         };
         Fonts {
+            reg: load(include_bytes!("../assets/fonts/inter_400.ttf")),
             med: load(include_bytes!("../assets/fonts/inter_500.ttf")),
             semi: load(include_bytes!("../assets/fonts/inter_600.ttf")),
         }
@@ -372,22 +480,17 @@ fn blurred_bg(art: &DynamicImage, w: u32, h: u32) -> RgbaImage {
 
 // ---------- card ----------
 
-/// A track's pre-rendered Apple Music-style header banner (background +
-/// album-art thumbnail + title/artist) and accent colour. Built once when
-/// `!lyrics` starts live sync; the attachment itself is never swapped while
-/// lines change.
+/// A track's pre-rendered card base (background + header). Cheap to clone per
+/// line, and safe to share between the render task and the sync loop.
 pub struct LyricsCard {
     base: RgbaImage,
-    accent: u32,
 }
 
 impl LyricsCard {
-    /// Builds the static banner image and accent colour from album-art bytes
-    /// and track metadata.
+    /// Builds the static base card from album-art bytes and track metadata.
     pub fn new(art_bytes: &[u8], title: &str, artist: &str) -> Result<Self, String> {
         let art = image::load_from_memory(art_bytes)
             .map_err(|error| format!("could not decode album art: {error}"))?;
-        let accent = accent_color(&art);
         let fnt = fonts();
 
         let mut base = blurred_bg(&art, WIDTH, HEIGHT);
@@ -411,40 +514,159 @@ impl LyricsCard {
                 112.0,
                 WHITE,
                 -0.3,
+                None,
             );
         }
         let artist = single_line(artist);
         if !artist.is_empty() {
-            let (scale, fitted) = fit_text(&fnt.med, 25.0, &artist, 0.0, HEADER_TEXT_WIDTH);
+            let (scale, fitted) = fit_text(&fnt.reg, 25.0, &artist, 0.0, HEADER_TEXT_WIDTH);
             draw_text(
                 &mut base,
-                &fnt.med,
+                &fnt.reg,
                 scale,
                 &fitted,
                 HEADER_TEXT_X,
                 150.0,
                 DIM,
                 0.0,
+                None,
             );
         }
 
-        Ok(Self { base, accent })
+        Ok(Self { base })
     }
 
-    /// JPEG bytes for the static 1600x900 banner attachment.
-    pub fn banner_jpeg(&self) -> Result<Vec<u8>, String> {
-        let rgb = DynamicImage::ImageRgba8(self.base.clone()).into_rgb8();
+    /// Paints one card frame: the lyric window around `index`, plus the
+    /// progress capsule and elapsed/total times.
+    fn frame_image(
+        &self,
+        lines: &[(Duration, String)],
+        index: Option<usize>,
+        position: Duration,
+        total: Option<Duration>,
+    ) -> RgbaImage {
+        let fnt = fonts();
+        let mut img = self.base.clone();
+        let cx = img.width() as f32 / 2.0;
+
+        // Lyric window: previous two, current, next two. Surrounding lines are
+        // dimmed; the current line is larger, bold white and drop-shadowed.
+        match index {
+            Some(i) => {
+                if let Some(line) = i.checked_sub(2).and_then(|j| lines.get(j)) {
+                    draw_lyric(&mut img, &fnt.med, 40.0, line, 270.0, cx, FAINT, 0.0, None);
+                }
+                if let Some(line) = i.checked_sub(1).and_then(|j| lines.get(j)) {
+                    draw_lyric(&mut img, &fnt.med, 46.0, line, 382.0, cx, DIM, 0.0, None);
+                }
+                if let Some(line) = lines.get(i) {
+                    draw_lyric(
+                        &mut img,
+                        &fnt.semi,
+                        62.0,
+                        line,
+                        502.0,
+                        cx,
+                        WHITE,
+                        -0.4,
+                        Some((0.0, 5.0, BLACK)),
+                    );
+                }
+                if let Some(line) = lines.get(i + 1) {
+                    draw_lyric(&mut img, &fnt.med, 46.0, line, 622.0, cx, DIM, 0.0, None);
+                }
+                if let Some(line) = lines.get(i + 2) {
+                    draw_lyric(&mut img, &fnt.med, 40.0, line, 734.0, cx, FAINT, 0.0, None);
+                }
+            }
+            // Intro: the opening lines are waiting, all dimmed.
+            None => {
+                if let Some(line) = lines.first() {
+                    draw_lyric(&mut img, &fnt.med, 46.0, line, 502.0, cx, DIM, 0.0, None);
+                }
+                if let Some(line) = lines.get(1) {
+                    draw_lyric(&mut img, &fnt.med, 46.0, line, 622.0, cx, DIM, 0.0, None);
+                }
+                if let Some(line) = lines.get(2) {
+                    draw_lyric(&mut img, &fnt.med, 40.0, line, 734.0, cx, FAINT, 0.0, None);
+                }
+            }
+        }
+
+        // Progress capsule + times below.
+        let left = 80.0;
+        let right = img.width() as f32 - 80.0;
+        let elapsed = fmt_time(position);
+        draw_text(
+            &mut img,
+            &fnt.reg,
+            PxScale::from(18.0),
+            &elapsed,
+            left,
+            858.0,
+            TIME,
+            0.0,
+            None,
+        );
+        if let Some(total) = total {
+            let secs = total.as_secs_f64().max(1.0);
+            let frac = (position.as_secs_f64() / secs).clamp(0.0, 1.0) as f32;
+            draw_progress(&mut img, left, 812.0, right, 4.0, frac, TRACK, WHITE);
+            let total = fmt_time(total);
+            draw_text_right(
+                &mut img,
+                &fnt.reg,
+                PxScale::from(18.0),
+                &total,
+                right,
+                858.0,
+                TIME,
+            );
+        }
+        img
+    }
+
+    /// Renders one frame of the card as JPEG bytes for the given lyric line
+    /// (or intro when `index` is `None`).
+    pub fn render(
+        &self,
+        lines: &[(Duration, String)],
+        index: Option<usize>,
+        position: Duration,
+        total: Option<Duration>,
+    ) -> Result<Vec<u8>, String> {
+        let img = self.frame_image(lines, index, position, total);
+        let rgb = DynamicImage::ImageRgba8(img).into_rgb8();
         let mut out = Vec::new();
         JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY)
             .encode_image(&rgb)
-            .map_err(|error| format!("could not encode lyrics banner: {error}"))?;
+            .map_err(|error| format!("could not encode lyrics card: {error}"))?;
         Ok(out)
     }
+}
 
-    /// Vibrant accent colour sampled from the album art, for the container.
-    pub fn accent(&self) -> u32 {
-        self.accent
+/// Draws one lyric line centered at `cx`, shrinking (then ellipsizing) to fit
+/// the card width.
+#[allow(clippy::too_many_arguments)]
+fn draw_lyric(
+    img: &mut RgbaImage,
+    font: &FontArc,
+    size: f32,
+    line: &(Duration, String),
+    baseline: f32,
+    cx: f32,
+    color: Rgba<u8>,
+    tracking: f32,
+    shadow: Option<(f32, f32, Rgba<u8>)>,
+) {
+    let text = single_line(&line.1);
+    if text.is_empty() {
+        return;
     }
+    let (scale, fitted) = fit_text(font, size, &text, tracking, MAX_LINE_WIDTH);
+    draw_text_center(
+        img, font, scale, &fitted, cx, baseline, color, tracking, shadow,
+    );
 }
 
 #[cfg(test)]
@@ -463,14 +685,57 @@ mod tests {
     }
 
     #[test]
-    fn renders_banner_jpeg_and_accent_for_long_metadata() {
+    fn renders_jpeg_card_for_all_line_states() {
+        let card = LyricsCard::new(&sample_art(), "Bohemian Rhapsody", "Queen").unwrap();
+        let lines: Vec<(Duration, String)> = vec![
+            (Duration::from_secs(10), "Is this the real life?".to_owned()),
+            (Duration::from_secs(20), "Is this just fantasy?".to_owned()),
+            (Duration::from_secs(30), "Caught in a landslide".to_owned()),
+            (Duration::from_secs(40), "No escape from reality".to_owned()),
+            (Duration::from_secs(50), "Open your eyes".to_owned()),
+        ];
+        for index in [None, Some(0), Some(2), Some(4)] {
+            let jpeg = card
+                .render(
+                    &lines,
+                    index,
+                    Duration::from_secs(157),
+                    Some(Duration::from_secs(355)),
+                )
+                .unwrap();
+            assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "index {index:?} should be JPEG");
+            assert!(jpeg.len() > 5_000);
+        }
+        // Unknown duration still renders (no progress capsule).
+        assert!(
+            card.render(&lines, Some(1), Duration::from_secs(5), None)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn long_lines_shrink_then_ellipsize() {
         let card =
             LyricsCard::new(&sample_art(), &"Very Long Title ".repeat(20), "Artist").unwrap();
-        let jpeg = card.banner_jpeg().unwrap();
+        let lines = vec![
+            (
+                Duration::from_secs(1),
+                "word ".repeat(120).trim().to_owned(),
+            ),
+            (
+                Duration::from_secs(2),
+                "a very long lyric line that still has to fit inside the card width somehow"
+                    .to_owned(),
+            ),
+        ];
+        let jpeg = card
+            .render(
+                &lines,
+                Some(0),
+                Duration::from_secs(1),
+                Some(Duration::from_secs(2)),
+            )
+            .unwrap();
         assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
-        assert!(jpeg.len() > 5_000);
-        // The sample has blue in it, so the accent should not fall back to the
-        // plain blurple panel colour.
-        assert_ne!(card.accent(), PANEL_COLOR);
     }
 }
