@@ -55,6 +55,10 @@ const EDIT_LATENCY_SEED: Duration = Duration::from_millis(250);
 /// Fire the pre-emptive edit this close to a line's timestamp; covers timing
 /// jitter and keeps the edit from landing too early when playback lags.
 const CLOSE_SLACK: Duration = Duration::from_millis(500);
+/// Using a constant attachment filename causes Discord to overwrite the
+/// existing attachment on upload rather than creating a new CDN URL, which
+/// eliminates the blank/loading flash per line change.
+const CARD_FILENAME: &str = "lyrics.jpg";
 /// A position drop bigger than this means the track was seeked backwards
 /// (e.g. songbird restarted a looped track), so the lyric window must snap
 /// back to the true line instead of waiting for the next forward boundary.
@@ -418,17 +422,11 @@ fn frame_position(
 struct PreparedFrame {
     index: usize,
     bytes: Vec<u8>,
-    filename: String,
 }
 
 /// What is currently shown on the live lyrics message.
 struct CardMessageState {
     rendered: Option<usize>,
-}
-
-fn next_card_filename(serial: &mut u64) -> String {
-    *serial += 1;
-    format!("lyrics_{serial}.jpg")
 }
 
 /// Small caption shown above the card image (and updated when sync ends).
@@ -453,21 +451,19 @@ async fn post_card_message(
     index: Option<usize>,
     intro_position: Duration,
     total: Option<Duration>,
-) -> Result<(MessageId, CardMessageState, u64), String> {
-    let mut serial = 0u64;
-    let filename = next_card_filename(&mut serial);
+) -> Result<(MessageId, CardMessageState), String> {
     let position = frame_position(lines, index, intro_position);
     let bytes = render_card(card.clone(), lines.to_vec(), index, position, total).await?;
     let builder = CreateMessage::new()
         .content(card_caption(true))
         .components(stop_button())
         .allowed_mentions(CreateAllowedMentions::new())
-        .files(vec![CreateAttachment::bytes(bytes, filename)]);
+        .files(vec![CreateAttachment::bytes(bytes, CARD_FILENAME)]);
     let message = channel
         .send_message(http, builder)
         .await
         .map_err(|error| error.to_string())?;
-    Ok((message.id, CardMessageState { rendered: index }, serial))
+    Ok((message.id, CardMessageState { rendered: index }))
 }
 
 /// Removes this task's stop flag when it exits, unless a newer `!lyrics`
@@ -679,19 +675,19 @@ async fn live_lyrics(
     let channel = ctx.channel_id();
     let http = &ctx.serenity_context().http;
     let card_message = match card {
-        Some(card) => match post_card_message(http, channel, &card, &lines, index, position, total)
-            .await
-        {
-            Ok((message_id, card_state, serial)) => Some((card, message_id, card_state, serial)),
-            Err(error) => {
-                tracing::warn!(%error, "could not post lyrics card; using text embed");
-                None
+        Some(card) => {
+            match post_card_message(http, channel, &card, &lines, index, position, total).await {
+                Ok((message_id, card_state)) => Some((card, message_id, card_state)),
+                Err(error) => {
+                    tracing::warn!(%error, "could not post lyrics card; using text embed");
+                    None
+                }
             }
-        },
+        }
         None => None,
     };
 
-    if let Some((card, message_id, card_state, serial)) = card_message {
+    if let Some((card, message_id, card_state)) = card_message {
         // Setup (rendering + uploading) took time; resample so the sync loop's
         // first pre-fire decision starts from the real playback position.
         let sync_position = track
@@ -712,7 +708,6 @@ async fn live_lyrics(
             lines,
             card,
             card_state,
-            serial,
             sync_position,
             total,
             page_url,
@@ -768,17 +763,15 @@ async fn show_card_frame(
     lines: &[(Duration, String)],
     total: Option<Duration>,
     state: &mut CardMessageState,
-    serial: &mut u64,
     index: Option<usize>,
     intro_position: Duration,
 ) -> Result<Duration, String> {
-    let filename = next_card_filename(serial);
     let position = frame_position(lines, index, intro_position);
     let bytes = render_card(card.clone(), lines.to_vec(), index, position, total).await?;
     let builder = EditMessage::new()
         .content(card_caption(true))
         .components(stop_button())
-        .attachments(EditAttachments::new().add(CreateAttachment::bytes(bytes, filename)));
+        .attachments(EditAttachments::new().add(CreateAttachment::bytes(bytes, CARD_FILENAME)));
     let started = Instant::now();
     channel
         .edit_message(http, message, builder)
@@ -800,19 +793,17 @@ async fn advance_card_frame(
     lines: &[(Duration, String)],
     total: Option<Duration>,
     state: &mut CardMessageState,
-    serial: &mut u64,
     prepared: Option<PreparedFrame>,
     show: usize,
     intro_position: Duration,
 ) -> Result<Duration, String> {
     let (filename, bytes) = match prepared {
-        Some(frame) if frame.index == show => (frame.filename, frame.bytes),
+        Some(frame) if frame.index == show => (CARD_FILENAME, frame.bytes),
         _ => {
-            let filename = next_card_filename(serial);
             let position = frame_position(lines, Some(show), intro_position);
             let bytes =
                 render_card(card.clone(), lines.to_vec(), Some(show), position, total).await?;
-            (filename, bytes)
+            (CARD_FILENAME, bytes)
         }
     };
     let builder = EditMessage::new()
@@ -857,7 +848,6 @@ async fn run_card_sync(
     lines: Vec<(Duration, String)>,
     card: Arc<LyricsCard>,
     mut card_state: CardMessageState,
-    mut serial: u64,
     initial_position: Duration,
     initial_total: Option<Duration>,
     initial_page_url: Option<String>,
@@ -884,15 +874,10 @@ async fn run_card_sync(
         if let Some(index) = next_index
             && prepared.as_ref().is_none_or(|frame| frame.index != index)
         {
-            let filename = next_card_filename(&mut serial);
             let frame_pos = frame_position(&lines, Some(index), position);
             match render_card(card.clone(), lines.clone(), Some(index), frame_pos, total).await {
                 Ok(bytes) => {
-                    prepared = Some(PreparedFrame {
-                        index,
-                        bytes,
-                        filename,
-                    });
+                    prepared = Some(PreparedFrame { index, bytes });
                 }
                 Err(error) => {
                     tracing::warn!(%error, "lyrics card render failed; using text embed");
@@ -977,7 +962,6 @@ async fn run_card_sync(
                     &lines,
                     total,
                     &mut card_state,
-                    &mut serial,
                     actual_index,
                     position,
                 )
@@ -1032,7 +1016,6 @@ async fn run_card_sync(
                 &lines,
                 total,
                 &mut card_state,
-                &mut serial,
                 Some(show),
                 position,
             )
@@ -1046,7 +1029,6 @@ async fn run_card_sync(
                 &lines,
                 total,
                 &mut card_state,
-                &mut serial,
                 prepared.take(),
                 show,
                 position,
@@ -1388,9 +1370,5 @@ mod tests {
             frame_position(&lines, None, Duration::from_secs(5)),
             Duration::from_secs(5)
         );
-
-        let mut serial = 0;
-        assert_eq!(next_card_filename(&mut serial), "lyrics_1.jpg");
-        assert_eq!(next_card_filename(&mut serial), "lyrics_2.jpg");
     }
 }
