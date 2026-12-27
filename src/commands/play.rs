@@ -176,15 +176,20 @@ pub async fn play(
     let data = ctx.data().clone();
 
     // yt-dlp source: direct HTTP download if the song is a URL, otherwise search.
+    // Shared env-configured args (cookies, proxy, player client) apply here too.
     let mut source = if is_url {
         YoutubeDl::new(data.http_client.clone(), song.clone())
     } else {
         YoutubeDl::new_search(data.http_client.clone(), song.clone())
-    };
+    }
+    .user_args(data.yt_dlp.args().to_vec());
 
     let result = match source.query(1).await {
         Ok(mut results) => results.remove(0),
         Err(error) => {
+            let error_text = error.to_string();
+            let bot_check =
+                error_text.contains("Sign in to confirm") || error_text.contains("not a bot");
             tracing::warn!(
                 guild_id = guild_id.get(),
                 user_id = ctx.author().id.get(),
@@ -192,12 +197,17 @@ pub async fn play(
                 %error,
                 "yt-dlp could not resolve song"
             );
-            finish(
-                &ctx,
-                &format!("Could not find or load that song: {error}"),
-                None,
-            )
-            .await?;
+            let reply = if bot_check {
+                let hint = if data.yt_dlp.has_cookies() {
+                    "YouTube rejected the configured cookies — refresh the cookie secret and redeploy."
+                } else {
+                    "YouTube is blocking the bot's server IP (bot check). Set YTDLP_COOKIES_B64 (base64 of a signed-in cookies.txt) or YTDLP_COOKIES_FILE in the deployment."
+                };
+                format!("YouTube is asking the bot to sign in, so that song couldn't load. {hint}")
+            } else {
+                format!("Could not find or load that song: {error}")
+            };
+            finish(&ctx, &reply, None).await?;
             return Ok(());
         }
     };
@@ -218,6 +228,7 @@ pub async fn play(
     // YtdlpSource, which watches the process exit status so mid-stream failures
     // are reported instead of looking like a normal track end.
     let child = match Command::new("yt-dlp")
+        .args(data.yt_dlp.args())
         .args([
             // --quiet keeps yt-dlp's own progress chatter (the "[youtube] ..."
             // and "[download] ..." lines on its stderr) out of the logs; real

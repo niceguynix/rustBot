@@ -21,6 +21,7 @@ pub async fn create_bot(
     let data = Arc::new(Data {
         songbird: songbird.clone(),
         http_client,
+        yt_dlp: crate::ytdlp::Config::from_env(),
         token: token.to_owned(),
         notify_channels: Default::default(),
         pins: Default::default(),

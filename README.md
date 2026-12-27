@@ -45,6 +45,22 @@ The `Dockerfile` builds `fambot` as `/usr/local/bin/fambot` using a Rust multi-s
 - Internet access to search/download songs.
 - `yt-dlp` on PATH (baked into the container).
 
+### YouTube bot checks (cookies and yt-dlp options)
+
+On a server/cloud IP YouTube commonly answers `yt-dlp` with `Sign in to confirm you're not a bot`. The reliable fix is giving `yt-dlp` cookies from a signed-in browser account; all options below are applied to both song resolution and the audio download process:
+
+| Env var | Effect |
+|---|---|
+| `YTDLP_COOKIES_FILE` | Path to a mountable Netscape-format `cookies.txt` (`--cookies`). Prefer a writable mount so `yt-dlp` can refresh it. |
+| `YTDLP_COOKIES_B64` | Base64 of `cookies.txt` contents (easiest as a Dokploy/secret env var). Written to a private temp file at startup. |
+| `YTDLP_COOKIES` | Raw `cookies.txt` contents (multiline, or single-line with escaped `\n` / `\t`). |
+| `YTDLP_PROXY` | Proxy URL passed as `--proxy` (e.g. a residential proxy). |
+| `YTDLP_PLAYER_CLIENT` | YouTube player-client override, e.g. `default,-web_embedded`. |
+| `YTDLP_EXTRACTOR_ARGS` | Extra `--extractor-args` value. |
+| `YTDLP_IPV4` | `1`/`true` to force IPv4 (`-4`); can help when IPv6 ranges are flagged. |
+
+To get cookies on a headless server: open a private/incognito browser window, sign in to YouTube (a throwaway account is safer than your personal one), export `cookies.txt` in Netscape format with a browser extension, then close the window without signing out. Keep the file fresh — YouTube rotates cookies and they expire, so if the bot check returns, export new cookies and update the secret. Base64-encode for `YTDLP_COOKIES_B64`, e.g. `base64 < cookies.txt | tr -d '\n'`.
+
 ### Logging
 
 Logs are structured `tracing` output, defaulting to `INFO`. The two chattiest dependencies — `serenity` (gateway/shard plumbing) and `songbird` (runner internals, config dumps, event chatter) — default to `WARN`, so the log stream shows fambot's own events (login, voice join, enqueue, playback actions, auto-disconnect) plus any warnings or errors. Override with `RUST_LOG`: e.g. `RUST_LOG=debug` for track-level details, or `RUST_LOG=fambot=debug,serenity=info` for targeted output. `yt-dlp` runs with `--quiet`, so its progress chatter stays out of the logs while real warnings/errors still surface.
@@ -65,7 +81,7 @@ git config core.hooksPath hooks
 ## How it works (brief)
 
 1. **Entry point** (`src/main.rs`) loads `.env` with `dotenv`, reads `DISCORD_TOKEN`, builds the Poise client (`src/bot.rs`) and starts it.
-2. **`!play`** (`src/commands/play.rs`): defers the slash interaction (Discord requires an ack within 3 s), resolves the song via songbird's `YoutubeDl` source (search or URL) for metadata, spawns `yt-dlp` and pipes its stdout into Songbird through a wrapper that watches the process exit status (so mid-stream failures get reported), joins your voice channel, and enqueues the audio into songbird's **built-in per-guild `TrackQueue`** (the `builtin-queue` feature) — it plays immediately if idle, or after the current track finishes. Replies with an edited deferred message carrying the embed.
+2. **`!play`** (`src/commands/play.rs`, `src/ytdlp.rs`): defers the slash interaction (Discord requires an ack within 3 s), resolves the song via songbird's `YoutubeDl` source (search or URL) for metadata, spawns `yt-dlp` and pipes its stdout into Songbird through a wrapper that watches the process exit status (so mid-stream failures get reported), joins your voice channel, and enqueues the audio into songbird's **built-in per-guild `TrackQueue`** (the `builtin-queue` feature) — it plays immediately if idle, or after the current track finishes. Replies with an edited deferred message carrying the embed. Both `yt-dlp` invocations receive the shared env-configured options from `src/ytdlp.rs` (cookies, proxy, player client, IPv4); a YouTube bot check is reported in Discord with a hint to configure cookies.
 3. **Queue controls** (`src/commands/music.rs`): `pause`/`resume`/`skip`/`stop`/`queue`/`volume` fetch the guild's `TrackQueue` via `songbird.get(guild_id)` and act on it, after checking the caller is in the bot's voice channel (so bystanders can't control playback). Track state lives entirely inside songbird — the bot keeps no separate track map.
 4. **Control panel** (`src/commands/controls.rs`): `!controls` renders an embed + button rows from the current track's state (`TrackHandle::get_info`) and attached metadata (`TrackHandle::data`). Button clicks arrive as component interactions, are filtered by custom-id prefix in the event handler (`src/bot.rs`), act on the queue, and edit the panel message in place.
 5. **Track lifecycle** (`src/track_events.rs`): every track carries songbird event handlers (attached *before* enqueue, so the first track is caught too) for `TrackEvent::Play`/`End`. On start: channel announcement, pinned-message refresh (with Skip/Loop/Stop buttons), listening presence, and a session-stats increment. On end: once the queue has drained, pin deletion and presence cleanup. The handlers only spawn work onto the tokio runtime — songbird's event thread also advances the queue and must never block on HTTP.
@@ -80,6 +96,7 @@ git config core.hooksPath hooks
 - `src/modals/mod.rs` — `Context`, `Error`, `Data`.
 - `src/commands/mod.rs` — re-exports the command modules.
 - `src/commands/play.rs` — `!play`.
+- `src/ytdlp.rs` — shared `yt-dlp` options/env config (cookies, proxy, player client, IPv4).
 - `src/commands/controls.rs` — `!controls` panel, track metadata, button-click handling (panel, now-playing pin, lyrics).
 - `src/commands/music.rs` — `!pause`, `!resume`, `!skip`, `!stop`, `!queue`, `!volume`.
 - `src/commands/lyrics.rs` — `!lyrics`: lrclib lookup, LRC parsing, live-synced message.

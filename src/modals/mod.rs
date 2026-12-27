@@ -38,6 +38,10 @@ pub struct UserStats {
 pub struct Data {
     pub songbird: std::sync::Arc<songbird::Songbird>,
     pub http_client: reqwest::Client,
+    /// Extra `yt-dlp` arguments from the environment (cookies, proxy,
+    /// YouTube player-client overrides, IPv4). Shared by song resolution and
+    /// the audio download process.
+    pub yt_dlp: crate::ytdlp::Config,
     /// Bot token, used to build throwaway serenity `Http` clients for
     /// out-of-band notices posted outside of command handling (track failures,
     /// auto-disconnects). `serenity::Http` is not `Clone`, so notices construct

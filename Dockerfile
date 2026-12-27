@@ -33,7 +33,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim AS runtime
 
-ARG YT_DLP_VERSION=2026.12.06
+ARG YT_DLP_VERSION=2026.12.12
 
 ENV HOME=/home/fambot \
     DENO_NO_UPDATE_CHECK=1 \

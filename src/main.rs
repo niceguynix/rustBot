@@ -5,6 +5,7 @@ mod commands;
 mod lyrics_card;
 mod modals;
 mod track_events;
+mod ytdlp;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
