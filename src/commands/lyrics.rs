@@ -6,28 +6,25 @@
 //! (timestamped) lyrics and the song is the current track, live sync follows
 //! playback with an Apple Music-style card (see [`crate::lyrics_card`]): the
 //! album art, lyric window, progress line and footer are all rendered into a
-//! 1600×900 JPEG frame, posted as the message's embed image with a stop
-//! button. To change lines without a loading-placeholder flash, each frame is
-//! uploaded one line ahead as the embed footer icon; when the line changes the
-//! edit only keeps that prefetched attachment and promotes it to the embed
-//! image while uploading the following frame as the new footer icon. Because
-//! the current line lives in the message state, a channel/screen remount
-//! always shows the right frame. A background task watches for pauses,
-//! seeks/loop restarts, track changes, queue drain, the ⏹ button, or a new
-//! `!lyrics`; it fires each edit a measured Discord round-trip *before* the
-//! line's timestamp so it lands on cue despite network latency. If the card
-//! request is rejected it falls back to the plain text embed (also per-line
-//! edits).
+//! 1600×900 JPEG frame and posted as a plain image attachment with a stop
+//! button. Each line change swaps in a pre-rendered next frame; Discord knows
+//! the attachment dimensions immediately and paints its ThumbHash placeholder
+//! (near-identical between frames) while the JPEG loads, avoiding the blank
+//! embed flash of editing an embed image. The current line lives in message
+//! state, so a channel/screen remount shows the right frame. A background task
+//! watches for pauses, seeks/loop restarts, track changes, queue drain, the ⏹
+//! button, or a new `!lyrics`; it fires each edit a measured Discord
+//! round-trip *before* the line's timestamp so it lands on cue despite network
+//! latency. If the card request is rejected it falls back to the plain text
+//! embed (also per-line edits).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use poise::serenity_prelude::{
-    AttachmentId, ChannelId, CreateAllowedMentions, CreateAttachment, CreateEmbed,
-    CreateEmbedFooter, CreateMessage, EditAttachments, EditMessage, GuildId, Http, Message,
-    MessageId,
+    ChannelId, CreateAllowedMentions, CreateAttachment, CreateEmbed, CreateEmbedFooter,
+    CreateMessage, EditAttachments, EditMessage, GuildId, Http, MessageId,
 };
 use songbird::tracks::{PlayMode, TrackHandle};
 
@@ -417,14 +414,6 @@ fn frame_position(
         .map_or(intro_position, |(at, _)| *at)
 }
 
-/// One attachment on the live lyrics message, with its Discord snowflake id
-/// once the API response has been inspected.
-#[derive(Clone, Debug)]
-struct FrameRef {
-    id: Option<AttachmentId>,
-    filename: String,
-}
-
 /// A rendered frame waiting to be uploaded on the next line change.
 struct PreparedFrame {
     index: usize,
@@ -432,10 +421,8 @@ struct PreparedFrame {
     filename: String,
 }
 
-/// What is currently on the live lyrics message.
+/// What is currently shown on the live lyrics message.
 struct CardMessageState {
-    current: FrameRef,
-    next: Option<FrameRef>,
     rendered: Option<usize>,
 }
 
@@ -444,171 +431,43 @@ fn next_card_filename(serial: &mut u64) -> String {
     format!("lyrics_{serial}.jpg")
 }
 
-/// The card's caption embed, with the current frame as its image and (while
-/// live) the prefetched next frame as its footer icon so the client loads it
-/// before the line change swaps it into the image.
-fn card_embed(
-    record: &LyricsRecord,
-    page_url: Option<&str>,
-    live: bool,
-    current_filename: Option<&str>,
-    next_filename: Option<&str>,
-) -> CreateEmbed {
-    let mut footer = CreateEmbedFooter::new(if live {
-        "🎤 lrclib.net · updating live"
+/// Small caption shown above the card image (and updated when sync ends).
+fn card_caption(live: bool) -> &'static str {
+    if live {
+        "-# 🎤 lrclib.net · updating live"
     } else {
-        "🎤 lrclib.net · sync ended"
-    });
-    if live && let Some(filename) = next_filename {
-        footer = footer.icon_url(format!("attachment://{filename}"));
+        "-# 🎤 lrclib.net · sync ended"
     }
-    let mut embed = CreateEmbed::new()
-        .title(format!("🎤 {}", record.track_name))
-        .color(controls::PANEL_COLOR)
-        .footer(footer);
-    if let Some(artist) = record
-        .artist_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|artist| !artist.is_empty())
-    {
-        embed = embed.description(format!("*{artist}*"));
-    }
-    if let Some(url) = page_url {
-        embed = embed.url(url);
-    }
-    if let Some(filename) = current_filename {
-        embed = embed.image(format!("attachment://{filename}"));
-    }
-    embed
 }
 
-/// Extracts the filename and attachment id from a Discord CDN/media-proxy URL
-/// (`.../attachments/<channel_id>/<attachment_id>/<filename>`). Attachments
-/// referenced by embeds are omitted from `message.attachments`, so their ids
-/// have to be recovered from the embed's resolved URLs to retain them on edit.
-fn attachment_id_from_url(url: &str) -> Option<(String, AttachmentId)> {
-    let path = url.split(['?', '#']).next()?;
-    let mut parts = path.split('/');
-    while let Some(part) = parts.next() {
-        if part == "attachments" {
-            let _channel_id = parts.next()?;
-            let id = parts.next()?.parse::<u64>().ok()?;
-            let filename = parts.next()?.to_owned();
-            return Some((filename, AttachmentId::new(id)));
-        }
-    }
-    None
-}
-
-/// Maps attachment filenames to ids from a message response, checking both the
-/// visible attachments list and resolved embed image/footer URLs.
-fn collect_attachment_ids(message: &Message) -> HashMap<String, AttachmentId> {
-    let mut ids = HashMap::new();
-    for attachment in &message.attachments {
-        ids.insert(attachment.filename.clone(), attachment.id);
-    }
-    for embed in &message.embeds {
-        let mut urls: Vec<&str> = Vec::new();
-        if let Some(image) = &embed.image {
-            urls.push(image.url.as_str());
-            if let Some(proxy) = image.proxy_url.as_deref() {
-                urls.push(proxy);
-            }
-        }
-        if let Some(thumbnail) = &embed.thumbnail {
-            urls.push(thumbnail.url.as_str());
-            if let Some(proxy) = thumbnail.proxy_url.as_deref() {
-                urls.push(proxy);
-            }
-        }
-        if let Some(footer) = &embed.footer {
-            if let Some(icon) = footer.icon_url.as_deref() {
-                urls.push(icon);
-            }
-            if let Some(proxy) = footer.proxy_icon_url.as_deref() {
-                urls.push(proxy);
-            }
-        }
-        for url in urls {
-            if let Some((filename, id)) = attachment_id_from_url(url) {
-                ids.entry(filename).or_insert(id);
-            }
-        }
-    }
-    ids
-}
-
-/// Posts the initial live card with the current frame and (if any) the next
-/// line's frame prefetched as the footer icon.
-#[allow(clippy::too_many_arguments)]
+/// Posts the initial live card as a plain image attachment. The card JPEG
+/// carries the whole unified design; posting it without an embed lets Discord
+/// use the attachment's ThumbHash placeholder and known dimensions while the
+/// next frame loads, instead of briefly collapsing an embed image to a blank
+/// box on every edit.
 async fn post_card_message(
     http: &Http,
     channel: ChannelId,
     card: &Arc<LyricsCard>,
-    record: &LyricsRecord,
     lines: &[(Duration, String)],
     index: Option<usize>,
     intro_position: Duration,
     total: Option<Duration>,
-    page_url: Option<&str>,
 ) -> Result<(MessageId, CardMessageState, u64), String> {
     let mut serial = 0u64;
-    let current_filename = next_card_filename(&mut serial);
-    let current_position = frame_position(lines, index, intro_position);
-    let current_bytes =
-        render_card(card.clone(), lines.to_vec(), index, current_position, total).await?;
-    let mut files = vec![CreateAttachment::bytes(
-        current_bytes,
-        current_filename.clone(),
-    )];
-    let next_index = next_line_index(lines, index);
-    let mut next_filename = None;
-    if let Some(next_index) = next_index {
-        let filename = next_card_filename(&mut serial);
-        let position = frame_position(lines, Some(next_index), intro_position);
-        let bytes = render_card(
-            card.clone(),
-            lines.to_vec(),
-            Some(next_index),
-            position,
-            total,
-        )
-        .await?;
-        files.push(CreateAttachment::bytes(bytes, filename.clone()));
-        next_filename = Some(filename);
-    }
-    // Use the builder here rather than the raw HTTP method: Serenity assigns
-    // unique placeholder ids to each new attachment so the multipart fields
-    // are `files[0]`, `files[1]`, matching the payload's attachment entries.
+    let filename = next_card_filename(&mut serial);
+    let position = frame_position(lines, index, intro_position);
+    let bytes = render_card(card.clone(), lines.to_vec(), index, position, total).await?;
     let builder = CreateMessage::new()
-        .embed(card_embed(
-            record,
-            page_url,
-            true,
-            Some(&current_filename),
-            next_filename.as_deref(),
-        ))
+        .content(card_caption(true))
         .components(stop_button())
         .allowed_mentions(CreateAllowedMentions::new())
-        .files(files);
+        .files(vec![CreateAttachment::bytes(bytes, filename)]);
     let message = channel
         .send_message(http, builder)
         .await
         .map_err(|error| error.to_string())?;
-    let ids = collect_attachment_ids(&message);
-    let state = CardMessageState {
-        current: FrameRef {
-            id: ids.get(&current_filename).copied(),
-            filename: current_filename,
-        },
-        next: next_filename.map(|filename| FrameRef {
-            id: ids.get(&filename).copied(),
-            filename,
-        }),
-        rendered: index,
-    };
-    Ok((message.id, state, serial))
+    Ok((message.id, CardMessageState { rendered: index }, serial))
 }
 
 /// Removes this task's stop flag when it exits, unless a newer `!lyrics`
@@ -820,18 +679,8 @@ async fn live_lyrics(
     let channel = ctx.channel_id();
     let http = &ctx.serenity_context().http;
     let card_message = match card {
-        Some(card) => match post_card_message(
-            http,
-            channel,
-            &card,
-            record,
-            &lines,
-            index,
-            position,
-            total,
-            page_url.as_deref(),
-        )
-        .await
+        Some(card) => match post_card_message(http, channel, &card, &lines, index, position, total)
+            .await
         {
             Ok((message_id, card_state, serial)) => Some((card, message_id, card_state, serial)),
             Err(error) => {
@@ -907,212 +756,94 @@ async fn live_lyrics(
     Ok(())
 }
 
-/// Re-renders the card at `index`, uploading a fresh current frame plus the
-/// next line's frame as the prefetched footer icon, and replaces all old
-/// attachments. Used for the initial send, backward seeks/loop restarts, and
-/// forward jumps past the prefetched line.
+/// Re-renders the card at `index` and replaces the message attachment. Used
+/// for the initial rebuild after backward seeks/loop restarts and forward
+/// jumps past the prefetched line.
 #[allow(clippy::too_many_arguments)]
 async fn show_card_frame(
     http: &Http,
     channel: ChannelId,
     message: MessageId,
     card: &Arc<LyricsCard>,
-    record: &LyricsRecord,
     lines: &[(Duration, String)],
     total: Option<Duration>,
-    page_url: Option<&str>,
     state: &mut CardMessageState,
     serial: &mut u64,
     index: Option<usize>,
     intro_position: Duration,
 ) -> Result<Duration, String> {
-    let current_filename = next_card_filename(serial);
-    let current_position = frame_position(lines, index, intro_position);
-    let current_bytes =
-        render_card(card.clone(), lines.to_vec(), index, current_position, total).await?;
-    let mut attachments = EditAttachments::new().add(CreateAttachment::bytes(
-        current_bytes,
-        current_filename.clone(),
-    ));
-    let next_index = next_line_index(lines, index);
-    let mut next_filename: Option<String> = None;
-    if let Some(next_index) = next_index {
-        let filename = next_card_filename(serial);
-        let position = frame_position(lines, Some(next_index), intro_position);
-        let bytes = render_card(
-            card.clone(),
-            lines.to_vec(),
-            Some(next_index),
-            position,
-            total,
-        )
-        .await?;
-        attachments = attachments.add(CreateAttachment::bytes(bytes, filename.clone()));
-        next_filename = Some(filename);
-    }
+    let filename = next_card_filename(serial);
+    let position = frame_position(lines, index, intro_position);
+    let bytes = render_card(card.clone(), lines.to_vec(), index, position, total).await?;
     let builder = EditMessage::new()
-        .embed(card_embed(
-            record,
-            page_url,
-            true,
-            Some(&current_filename),
-            next_filename.as_deref(),
-        ))
+        .content(card_caption(true))
         .components(stop_button())
-        .attachments(attachments);
+        .attachments(EditAttachments::new().add(CreateAttachment::bytes(bytes, filename)));
     let started = Instant::now();
-    let response = channel
+    channel
         .edit_message(http, message, builder)
         .await
         .map_err(|error| error.to_string())?;
-    let elapsed = started.elapsed();
-    let ids = collect_attachment_ids(&response);
-    state.current = FrameRef {
-        id: ids.get(&current_filename).copied(),
-        filename: current_filename,
-    };
-    state.next = next_filename.map(|filename| FrameRef {
-        id: ids.get(&filename).copied(),
-        filename,
-    });
     state.rendered = index;
-    Ok(elapsed)
+    Ok(started.elapsed())
 }
 
-/// Advances the card to `show`: promotes the already-uploaded next frame
-/// (prefetched as the footer icon) to the embed image and uploads the
-/// following frame as the new footer icon. Only the old current attachment is
-/// dropped.
+/// Advances the card to `show` by replacing the message's attachment with the
+/// prefetched next frame. The rest of the message (caption and stop button) is
+/// left untouched; only the attachment uploads.
 #[allow(clippy::too_many_arguments)]
 async fn advance_card_frame(
     http: &Http,
     channel: ChannelId,
     message: MessageId,
     card: &Arc<LyricsCard>,
-    record: &LyricsRecord,
     lines: &[(Duration, String)],
     total: Option<Duration>,
-    page_url: Option<&str>,
     state: &mut CardMessageState,
     serial: &mut u64,
     prepared: Option<PreparedFrame>,
     show: usize,
     intro_position: Duration,
 ) -> Result<Duration, String> {
-    let Some(next_ref) = state.next.clone() else {
-        return Err("no prefetched lyrics frame".to_owned());
-    };
-    let Some(next_id) = next_ref.id else {
-        return Err("prefetched lyrics frame is missing its attachment id".to_owned());
-    };
-    let new_next_index = next_line_index(lines, Some(show));
-    let mut attachments = EditAttachments::new().keep(next_id);
-    let mut new_next_filename: Option<String> = None;
-    if let Some(index) = new_next_index {
-        let (filename, bytes) = match prepared {
-            Some(frame) if frame.index == index => (frame.filename, frame.bytes),
-            _ => {
-                let filename = next_card_filename(serial);
-                let position = frame_position(lines, Some(index), intro_position);
-                let bytes =
-                    render_card(card.clone(), lines.to_vec(), Some(index), position, total).await?;
-                (filename, bytes)
-            }
-        };
-        attachments = attachments.add(CreateAttachment::bytes(bytes, filename.clone()));
-        new_next_filename = Some(filename);
-    }
-    let builder = EditMessage::new()
-        .embed(card_embed(
-            record,
-            page_url,
-            true,
-            Some(&next_ref.filename),
-            new_next_filename.as_deref(),
-        ))
-        .components(stop_button())
-        .attachments(attachments);
-    let started = Instant::now();
-    let response = channel
-        .edit_message(http, message, builder)
-        .await
-        .map_err(|error| error.to_string())?;
-    let elapsed = started.elapsed();
-    let ids = collect_attachment_ids(&response);
-    state.current = FrameRef {
-        id: Some(next_id),
-        filename: next_ref.filename,
-    };
-    state.next = new_next_filename.map(|filename| FrameRef {
-        id: ids.get(&filename).copied(),
-        filename,
-    });
-    state.rendered = Some(show);
-    Ok(elapsed)
-}
-
-/// Marks a live card as ended: keeps the current image, removes the prefetched
-/// next frame and the stop button, and switches the footer to "sync ended".
-#[allow(clippy::too_many_arguments)]
-async fn finish_card_message(
-    http: &Http,
-    channel: ChannelId,
-    message: MessageId,
-    card: &Arc<LyricsCard>,
-    record: &LyricsRecord,
-    lines: &[(Duration, String)],
-    total: Option<Duration>,
-    page_url: Option<&str>,
-    state: &mut CardMessageState,
-    serial: &mut u64,
-    intro_position: Duration,
-) {
-    let (filename, attachments) = if let Some(id) = state.current.id {
-        (
-            state.current.filename.clone(),
-            EditAttachments::new().keep(id),
-        )
-    } else {
-        // The response's resolved URLs did not reveal the attachment id; post
-        // a fresh copy of the current frame so all old attachments can drop.
-        let filename = next_card_filename(serial);
-        let position = frame_position(lines, state.rendered, intro_position);
-        match render_card(
-            card.clone(),
-            lines.to_vec(),
-            state.rendered,
-            position,
-            total,
-        )
-        .await
-        {
-            Ok(bytes) => (
-                filename.clone(),
-                EditAttachments::new().add(CreateAttachment::bytes(bytes, filename.clone())),
-            ),
-            Err(error) => {
-                tracing::warn!(%error, "could not render final lyrics card frame");
-                return;
-            }
+    let (filename, bytes) = match prepared {
+        Some(frame) if frame.index == show => (frame.filename, frame.bytes),
+        _ => {
+            let filename = next_card_filename(serial);
+            let position = frame_position(lines, Some(show), intro_position);
+            let bytes =
+                render_card(card.clone(), lines.to_vec(), Some(show), position, total).await?;
+            (filename, bytes)
         }
     };
     let builder = EditMessage::new()
-        .embed(card_embed(record, page_url, false, Some(&filename), None))
-        .components(Vec::new())
-        .attachments(attachments);
+        .attachments(EditAttachments::new().add(CreateAttachment::bytes(bytes, filename)));
+    let started = Instant::now();
+    channel
+        .edit_message(http, message, builder)
+        .await
+        .map_err(|error| error.to_string())?;
+    state.rendered = Some(show);
+    Ok(started.elapsed())
+}
+
+/// Marks a live card as ended: updates the caption and removes the stop
+/// button while leaving the current frame attachment untouched.
+async fn finish_card_message(http: &Http, channel: ChannelId, message: MessageId) {
+    let builder = EditMessage::new()
+        .content(card_caption(false))
+        .components(Vec::new());
     if let Err(error) = channel.edit_message(http, message, builder).await {
         tracing::warn!(%error, "could not mark synced lyrics as ended");
     }
 }
 
-/// Keeps the live Apple Music-style card in sync line by line. Each line
-/// change reuses the frame already uploaded as the footer icon (and uploads
-/// the following line's frame), so the full image URL was fetched ahead of
-/// time and the message never needs an in-place attachment replacement. The
-/// latest line is always the embed image in message state, so channel/screen
-/// remounts show the current line. Handles pauses, forward seeks (catch-up),
-/// backward seeks/loop restarts (fresh rebuild), track changes, queue drain,
-/// the stop flag, and marks the message ended on exit.
+/// Keeps the live Apple Music-style card in sync line by line. The next
+/// line's frame is rendered ahead in memory; each line change replaces the
+/// message's single image attachment with that frame. The latest line lives
+/// in message state, so channel/screen remounts show the current line.
+/// Handles pauses, forward seeks (catch-up), backward seeks/loop restarts
+/// (fresh rebuild), track changes, queue drain, the stop flag, and marks the
+/// message ended on exit.
 #[allow(clippy::too_many_arguments)]
 async fn run_card_sync(
     data: Arc<Data>,
@@ -1140,18 +871,17 @@ async fn run_card_sync(
 
     loop {
         // The line to show next: after the rendered one (or the first line
-        // while the intro plays). The frame after that is what the next edit
-        // will upload as the new footer-icon prefetch.
+        // while the intro plays). Render that frame ahead so the edit only has
+        // to upload bytes when the line boundary arrives.
         let next_index = next_line_index(&lines, card_state.rendered);
-        let prefetch_index = next_index.and_then(|index| lines.get(index + 1).map(|_| index + 1));
         if prepared
             .as_ref()
-            .is_some_and(|frame| Some(frame.index) != prefetch_index)
+            .is_some_and(|frame| Some(frame.index) != next_index)
         {
             prepared = None;
         }
         let cycle_started = Instant::now();
-        if let Some(index) = prefetch_index
+        if let Some(index) = next_index
             && prepared.as_ref().is_none_or(|frame| frame.index != index)
         {
             let filename = next_card_filename(&mut serial);
@@ -1244,10 +974,8 @@ async fn run_card_sync(
                     channel,
                     message,
                     &card,
-                    &record,
                     &lines,
                     total,
-                    page_url.as_deref(),
                     &mut card_state,
                     &mut serial,
                     actual_index,
@@ -1295,22 +1023,14 @@ async fn run_card_sync(
         if let Some(true_index) = true_index {
             show = true_index;
         }
-        let result = if jumped
-            || card_state
-                .next
-                .as_ref()
-                .and_then(|frame| frame.id)
-                .is_none()
-        {
+        let result = if jumped || prepared.as_ref().is_none_or(|frame| frame.index != show) {
             show_card_frame(
                 &http,
                 channel,
                 message,
                 &card,
-                &record,
                 &lines,
                 total,
-                page_url.as_deref(),
                 &mut card_state,
                 &mut serial,
                 Some(show),
@@ -1323,10 +1043,8 @@ async fn run_card_sync(
                 channel,
                 message,
                 &card,
-                &record,
                 &lines,
                 total,
-                page_url.as_deref(),
                 &mut card_state,
                 &mut serial,
                 prepared.take(),
@@ -1352,20 +1070,7 @@ async fn run_card_sync(
         }
     }
 
-    finish_card_message(
-        &http,
-        channel,
-        message,
-        &card,
-        &record,
-        &lines,
-        total,
-        page_url.as_deref(),
-        &mut card_state,
-        &mut serial,
-        position,
-    )
-    .await;
+    finish_card_message(&http, channel, message).await;
     finish_sync(&data, guild_id, &stop).await;
 }
 
@@ -1394,6 +1099,7 @@ async fn fall_back_to_text(
             http,
             message,
             EditMessage::new()
+                .content("")
                 .embed(embed)
                 .components(stop_button())
                 .remove_all_attachments(),
@@ -1642,16 +1348,6 @@ mod tests {
         assert_eq!(lines, vec![(Duration::from_secs(3), "歌".to_owned())]);
     }
 
-    fn sample_record() -> LyricsRecord {
-        LyricsRecord {
-            track_name: "Song".to_owned(),
-            artist_name: Some("Artist".to_owned()),
-            instrumental: false,
-            plain_lyrics: None,
-            synced_lyrics: None,
-        }
-    }
-
     fn sample_lines() -> Vec<(Duration, String)> {
         vec![
             (Duration::from_secs(0), "One".to_owned()),
@@ -1662,36 +1358,9 @@ mod tests {
     }
 
     #[test]
-    fn card_embed_references_current_frame_and_prefetches_next() {
-        let record = sample_record();
-        let embed = serde_json::to_value(card_embed(
-            &record,
-            Some("https://example.test/song"),
-            true,
-            Some("lyrics_1.jpg"),
-            Some("lyrics_2.jpg"),
-        ))
-        .unwrap();
-        assert_eq!(embed["title"], "🎤 Song");
-        assert_eq!(embed["description"], "*Artist*");
-        assert_eq!(embed["color"], controls::PANEL_COLOR);
-        assert_eq!(embed["url"], "https://example.test/song");
-        assert_eq!(embed["image"]["url"], "attachment://lyrics_1.jpg");
-        assert_eq!(embed["footer"]["text"], "🎤 lrclib.net · updating live");
-        assert_eq!(embed["footer"]["icon_url"], "attachment://lyrics_2.jpg");
-
-        let ended = serde_json::to_value(card_embed(
-            &record,
-            None,
-            false,
-            Some("lyrics_9.jpg"),
-            Some("lyrics_10.jpg"),
-        ))
-        .unwrap();
-        assert_eq!(ended["image"]["url"], "attachment://lyrics_9.jpg");
-        assert_eq!(ended["footer"]["text"], "🎤 lrclib.net · sync ended");
-        assert!(ended["footer"].get("icon_url").is_none());
-        assert!(ended.get("url").is_none());
+    fn card_caption_shows_live_and_ended_states() {
+        assert_eq!(card_caption(true), "-# 🎤 lrclib.net · updating live");
+        assert_eq!(card_caption(false), "-# 🎤 lrclib.net · sync ended");
     }
 
     #[test]
@@ -1703,25 +1372,6 @@ mod tests {
         );
         let mentions = serde_json::to_value(CreateAllowedMentions::new()).unwrap();
         assert_eq!(mentions["parse"], serde_json::json!([]));
-    }
-
-    #[test]
-    fn parses_attachment_ids_from_cdn_and_media_proxy_urls() {
-        let (filename, id) = attachment_id_from_url(
-            "https://cdn.discordapp.com/attachments/111/222/lyrics_7.jpg?ex=abc",
-        )
-        .unwrap();
-        assert_eq!(filename, "lyrics_7.jpg");
-        assert_eq!(id.get(), 222);
-
-        let (filename, id) =
-            attachment_id_from_url("https://media.discordapp.net/attachments/111/333/lyrics_8.jpg")
-                .unwrap();
-        assert_eq!(filename, "lyrics_8.jpg");
-        assert_eq!(id.get(), 333);
-
-        assert!(attachment_id_from_url("attachment://lyrics_7.jpg").is_none());
-        assert!(attachment_id_from_url("https://example.com/nope.jpg").is_none());
     }
 
     #[test]

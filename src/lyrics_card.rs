@@ -7,10 +7,12 @@
 //! for the whole track. Each frame copies that base and draws only the lyric
 //! window and progress line.
 //!
-//! Live sync renders one static JPEG frame per lyric line. Each frame is
-//! uploaded one line ahead and referenced from the live message, so switching
-//! lines never replaces an attachment and a channel/screen remount always
-//! shows the current line.
+//! Live sync renders one static JPEG frame per lyric line and posts it as the
+//! live message's image attachment. The next line's frame is rendered ahead
+//! and swapped in on cue; Discord paints the attachment's ThumbHash
+//! placeholder (near-identical between frames) while the new image loads, and
+//! the current line lives in message state so a channel/screen remount shows
+//! the right frame.
 //!
 //! Rendering is pure Rust (`image` + `ab_glyph`) with Inter TTF subsets
 //! bundled under `assets/fonts/`, so the runtime container needs no fonts.
