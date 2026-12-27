@@ -25,8 +25,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use poise::serenity_prelude::{
-    AttachmentId, ChannelId, CreateAttachment, CreateEmbed, CreateEmbedFooter, CreateMessage,
-    EditMessage, GuildId, Http, Message, MessageId,
+    AttachmentId, ChannelId, CreateAllowedMentions, CreateAttachment, CreateEmbed,
+    CreateEmbedFooter, CreateMessage, EditAttachments, EditMessage, GuildId, Http, Message,
+    MessageId,
 };
 use songbird::tracks::{PlayMode, TrackHandle};
 
@@ -443,112 +444,43 @@ fn next_card_filename(serial: &mut u64) -> String {
     format!("lyrics_{serial}.jpg")
 }
 
-/// The stop button JSON for the live lyrics card.
-fn stop_components() -> serde_json::Value {
-    serde_json::json!([{
-        "type": 1,
-        "components": [{
-            "type": 2,
-            "custom_id": "fambot:lyrics:stop",
-            "style": 2,
-            "label": "Stop updates",
-            "emoji": {"name": "⏹️"},
-        }],
-    }])
-}
-
 /// The card's caption embed, with the current frame as its image and (while
 /// live) the prefetched next frame as its footer icon so the client loads it
 /// before the line change swaps it into the image.
-fn card_embed_json(
+fn card_embed(
     record: &LyricsRecord,
     page_url: Option<&str>,
     live: bool,
     current_filename: Option<&str>,
     next_filename: Option<&str>,
-) -> serde_json::Value {
-    let mut embed = serde_json::Map::new();
-    embed.insert(
-        "title".to_owned(),
-        serde_json::json!(format!("🎤 {}", record.track_name)),
-    );
+) -> CreateEmbed {
+    let mut footer = CreateEmbedFooter::new(if live {
+        "🎤 lrclib.net · updating live"
+    } else {
+        "🎤 lrclib.net · sync ended"
+    });
+    if live && let Some(filename) = next_filename {
+        footer = footer.icon_url(format!("attachment://{filename}"));
+    }
+    let mut embed = CreateEmbed::new()
+        .title(format!("🎤 {}", record.track_name))
+        .color(controls::PANEL_COLOR)
+        .footer(footer);
     if let Some(artist) = record
         .artist_name
         .as_deref()
         .map(str::trim)
         .filter(|artist| !artist.is_empty())
     {
-        embed.insert(
-            "description".to_owned(),
-            serde_json::json!(format!("*{artist}*")),
-        );
+        embed = embed.description(format!("*{artist}*"));
     }
-    embed.insert("color".to_owned(), serde_json::json!(controls::PANEL_COLOR));
     if let Some(url) = page_url {
-        embed.insert("url".to_owned(), serde_json::json!(url));
+        embed = embed.url(url);
     }
     if let Some(filename) = current_filename {
-        embed.insert(
-            "image".to_owned(),
-            serde_json::json!({"url": format!("attachment://{filename}")}),
-        );
+        embed = embed.image(format!("attachment://{filename}"));
     }
-    let mut footer = serde_json::Map::new();
-    footer.insert(
-        "text".to_owned(),
-        serde_json::json!(if live {
-            "🎤 lrclib.net · updating live"
-        } else {
-            "🎤 lrclib.net · sync ended"
-        }),
-    );
-    if live && let Some(filename) = next_filename {
-        footer.insert(
-            "icon_url".to_owned(),
-            serde_json::json!(format!("attachment://{filename}")),
-        );
-    }
-    embed.insert("footer".to_owned(), serde_json::Value::Object(footer));
-    serde_json::Value::Object(embed)
-}
-
-/// Full message payload for a card post/edit: embed, stop button while live,
-/// and the attachment requests (retained ids and new `files[n]` placeholders).
-fn card_message_payload(
-    record: &LyricsRecord,
-    page_url: Option<&str>,
-    live: bool,
-    current_filename: Option<&str>,
-    next_filename: Option<&str>,
-    attachments: Vec<serde_json::Value>,
-) -> serde_json::Value {
-    let mut payload = serde_json::Map::new();
-    payload.insert(
-        "allowed_mentions".to_owned(),
-        serde_json::json!({"parse": []}),
-    );
-    payload.insert(
-        "embeds".to_owned(),
-        serde_json::json!([card_embed_json(
-            record,
-            page_url,
-            live,
-            current_filename,
-            next_filename,
-        )]),
-    );
-    if live {
-        payload.insert("components".to_owned(), stop_components());
-    } else {
-        payload.insert("components".to_owned(), serde_json::json!([]));
-    }
-    if !attachments.is_empty() {
-        payload.insert(
-            "attachments".to_owned(),
-            serde_json::Value::Array(attachments),
-        );
-    }
-    serde_json::Value::Object(payload)
+    embed
 }
 
 /// Extracts the filename and attachment id from a Discord CDN/media-proxy URL
@@ -630,10 +562,6 @@ async fn post_card_message(
         current_bytes,
         current_filename.clone(),
     )];
-    let mut attachments = vec![serde_json::json!({
-        "id": 0,
-        "filename": current_filename,
-    })];
     let next_index = next_line_index(lines, index);
     let mut next_filename = None;
     if let Some(next_index) = next_index {
@@ -648,22 +576,24 @@ async fn post_card_message(
         )
         .await?;
         files.push(CreateAttachment::bytes(bytes, filename.clone()));
-        attachments.push(serde_json::json!({
-            "id": 1,
-            "filename": filename,
-        }));
         next_filename = Some(filename);
     }
-    let payload = card_message_payload(
-        record,
-        page_url,
-        true,
-        Some(&current_filename),
-        next_filename.as_deref(),
-        attachments,
-    );
-    let message = http
-        .send_message(channel, files, &payload)
+    // Use the builder here rather than the raw HTTP method: Serenity assigns
+    // unique placeholder ids to each new attachment so the multipart fields
+    // are `files[0]`, `files[1]`, matching the payload's attachment entries.
+    let builder = CreateMessage::new()
+        .embed(card_embed(
+            record,
+            page_url,
+            true,
+            Some(&current_filename),
+            next_filename.as_deref(),
+        ))
+        .components(stop_button())
+        .allowed_mentions(CreateAllowedMentions::new())
+        .files(files);
+    let message = channel
+        .send_message(http, builder)
         .await
         .map_err(|error| error.to_string())?;
     let ids = collect_attachment_ids(&message);
@@ -1000,14 +930,10 @@ async fn show_card_frame(
     let current_position = frame_position(lines, index, intro_position);
     let current_bytes =
         render_card(card.clone(), lines.to_vec(), index, current_position, total).await?;
-    let mut files = vec![CreateAttachment::bytes(
+    let mut attachments = EditAttachments::new().add(CreateAttachment::bytes(
         current_bytes,
         current_filename.clone(),
-    )];
-    let mut attachments = vec![serde_json::json!({
-        "id": 0,
-        "filename": current_filename,
-    })];
+    ));
     let next_index = next_line_index(lines, index);
     let mut next_filename: Option<String> = None;
     if let Some(next_index) = next_index {
@@ -1021,24 +947,22 @@ async fn show_card_frame(
             total,
         )
         .await?;
-        files.push(CreateAttachment::bytes(bytes, filename.clone()));
-        attachments.push(serde_json::json!({
-            "id": 1,
-            "filename": filename,
-        }));
+        attachments = attachments.add(CreateAttachment::bytes(bytes, filename.clone()));
         next_filename = Some(filename);
     }
-    let payload = card_message_payload(
-        record,
-        page_url,
-        true,
-        Some(&current_filename),
-        next_filename.as_deref(),
-        attachments,
-    );
+    let builder = EditMessage::new()
+        .embed(card_embed(
+            record,
+            page_url,
+            true,
+            Some(&current_filename),
+            next_filename.as_deref(),
+        ))
+        .components(stop_button())
+        .attachments(attachments);
     let started = Instant::now();
-    let response = http
-        .edit_message(channel, message, &payload, files)
+    let response = channel
+        .edit_message(http, message, builder)
         .await
         .map_err(|error| error.to_string())?;
     let elapsed = started.elapsed();
@@ -1082,8 +1006,7 @@ async fn advance_card_frame(
         return Err("prefetched lyrics frame is missing its attachment id".to_owned());
     };
     let new_next_index = next_line_index(lines, Some(show));
-    let mut files = Vec::new();
-    let mut attachments = vec![serde_json::json!({"id": next_id.get().to_string()})];
+    let mut attachments = EditAttachments::new().keep(next_id);
     let mut new_next_filename: Option<String> = None;
     if let Some(index) = new_next_index {
         let (filename, bytes) = match prepared {
@@ -1096,24 +1019,22 @@ async fn advance_card_frame(
                 (filename, bytes)
             }
         };
-        files.push(CreateAttachment::bytes(bytes, filename.clone()));
-        attachments.push(serde_json::json!({
-            "id": 0,
-            "filename": filename,
-        }));
+        attachments = attachments.add(CreateAttachment::bytes(bytes, filename.clone()));
         new_next_filename = Some(filename);
     }
-    let payload = card_message_payload(
-        record,
-        page_url,
-        true,
-        Some(&next_ref.filename),
-        new_next_filename.as_deref(),
-        attachments,
-    );
+    let builder = EditMessage::new()
+        .embed(card_embed(
+            record,
+            page_url,
+            true,
+            Some(&next_ref.filename),
+            new_next_filename.as_deref(),
+        ))
+        .components(stop_button())
+        .attachments(attachments);
     let started = Instant::now();
-    let response = http
-        .edit_message(channel, message, &payload, files)
+    let response = channel
+        .edit_message(http, message, builder)
         .await
         .map_err(|error| error.to_string())?;
     let elapsed = started.elapsed();
@@ -1146,11 +1067,10 @@ async fn finish_card_message(
     serial: &mut u64,
     intro_position: Duration,
 ) {
-    let (filename, files, attachments) = if let Some(id) = state.current.id {
+    let (filename, attachments) = if let Some(id) = state.current.id {
         (
             state.current.filename.clone(),
-            Vec::new(),
-            vec![serde_json::json!({"id": id.get().to_string()})],
+            EditAttachments::new().keep(id),
         )
     } else {
         // The response's resolved URLs did not reveal the attachment id; post
@@ -1168,11 +1088,7 @@ async fn finish_card_message(
         {
             Ok(bytes) => (
                 filename.clone(),
-                vec![CreateAttachment::bytes(bytes, filename.clone())],
-                vec![serde_json::json!({
-                    "id": 0,
-                    "filename": filename,
-                })],
+                EditAttachments::new().add(CreateAttachment::bytes(bytes, filename.clone())),
             ),
             Err(error) => {
                 tracing::warn!(%error, "could not render final lyrics card frame");
@@ -1180,8 +1096,11 @@ async fn finish_card_message(
             }
         }
     };
-    let payload = card_message_payload(record, page_url, false, Some(&filename), None, attachments);
-    if let Err(error) = http.edit_message(channel, message, &payload, files).await {
+    let builder = EditMessage::new()
+        .embed(card_embed(record, page_url, false, Some(&filename), None))
+        .components(Vec::new())
+        .attachments(attachments);
+    if let Err(error) = channel.edit_message(http, message, builder).await {
         tracing::warn!(%error, "could not mark synced lyrics as ended");
     }
 }
@@ -1745,13 +1664,14 @@ mod tests {
     #[test]
     fn card_embed_references_current_frame_and_prefetches_next() {
         let record = sample_record();
-        let embed = card_embed_json(
+        let embed = serde_json::to_value(card_embed(
             &record,
             Some("https://example.test/song"),
             true,
             Some("lyrics_1.jpg"),
             Some("lyrics_2.jpg"),
-        );
+        ))
+        .unwrap();
         assert_eq!(embed["title"], "🎤 Song");
         assert_eq!(embed["description"], "*Artist*");
         assert_eq!(embed["color"], controls::PANEL_COLOR);
@@ -1760,13 +1680,14 @@ mod tests {
         assert_eq!(embed["footer"]["text"], "🎤 lrclib.net · updating live");
         assert_eq!(embed["footer"]["icon_url"], "attachment://lyrics_2.jpg");
 
-        let ended = card_embed_json(
+        let ended = serde_json::to_value(card_embed(
             &record,
             None,
             false,
             Some("lyrics_9.jpg"),
             Some("lyrics_10.jpg"),
-        );
+        ))
+        .unwrap();
         assert_eq!(ended["image"]["url"], "attachment://lyrics_9.jpg");
         assert_eq!(ended["footer"]["text"], "🎤 lrclib.net · sync ended");
         assert!(ended["footer"].get("icon_url").is_none());
@@ -1774,47 +1695,14 @@ mod tests {
     }
 
     #[test]
-    fn card_payload_has_attachment_requests_and_stop_button_while_live() {
-        let payload = card_message_payload(
-            &sample_record(),
-            None,
-            true,
-            Some("lyrics_1.jpg"),
-            Some("lyrics_2.jpg"),
-            vec![
-                serde_json::json!({"id": 0, "filename": "lyrics_1.jpg"}),
-                serde_json::json!({"id": 1, "filename": "lyrics_2.jpg"}),
-            ],
-        );
+    fn stop_button_and_allowed_mentions_serialize() {
+        let components = serde_json::to_value(stop_button()).unwrap();
         assert_eq!(
-            payload["allowed_mentions"],
-            serde_json::json!({"parse": []})
-        );
-        assert_eq!(payload["attachments"][0]["id"], 0);
-        assert_eq!(payload["attachments"][1]["filename"], "lyrics_2.jpg");
-        assert_eq!(
-            payload["embeds"][0]["image"]["url"],
-            "attachment://lyrics_1.jpg"
-        );
-        assert_eq!(
-            payload["embeds"][0]["footer"]["icon_url"],
-            "attachment://lyrics_2.jpg"
-        );
-        assert_eq!(
-            payload["components"][0]["components"][0]["custom_id"],
+            components[0]["components"][0]["custom_id"],
             "fambot:lyrics:stop"
         );
-
-        let ended = card_message_payload(
-            &sample_record(),
-            None,
-            false,
-            Some("lyrics_9.jpg"),
-            None,
-            vec![serde_json::json!({"id": "123"})],
-        );
-        assert_eq!(ended["components"], serde_json::json!([]));
-        assert_eq!(ended["attachments"][0]["id"], "123");
+        let mentions = serde_json::to_value(CreateAllowedMentions::new()).unwrap();
+        assert_eq!(mentions["parse"], serde_json::json!([]));
     }
 
     #[test]
