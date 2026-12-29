@@ -39,6 +39,7 @@ The `Dockerfile` builds `fambot` as `/usr/local/bin/fambot` using a Rust multi-s
 - Creates a Python venv at `/opt/yt-dlp` with pinned `yt-dlp` (see `ARG YT_DLP_VERSION`) and `yt-dlp-ejs`.
 - Installs Deno (needed by `yt-dlp-ejs` for YouTube challenge solving).
 - Creates system user `fambot` (uid 10001); the binary runs as that user.
+- Creates `/cache` (owned by `fambot`) for the local song cache and sets `YTDLP_CACHE_DIR=/cache`; bind-mount storage over `/cache` to persist it across redeploys (see [Local song cache](#local-song-cache)).
 - Lyric-card fonts (Inter subsets, SIL OFL — see `assets/fonts/`) are compiled into the binary, so the runtime image needs no system fonts.
 
 ### Prerequisites
@@ -61,14 +62,21 @@ On a server/cloud IP YouTube commonly answers `yt-dlp` with `Sign in to confirm 
 | `YTDLP_PLAYER_CLIENT` | YouTube player-client override, e.g. `default,-web_embedded`. |
 | `YTDLP_EXTRACTOR_ARGS` | Extra `--extractor-args` value. |
 | `YTDLP_IPV4` | `1`/`true` to force IPv4 (`-4`); can help when IPv6 ranges are flagged. |
-| `YTDLP_CACHE_DIR` | Local audio cache directory (default `./cache`). Set to `off`/`none`/`disabled` to turn caching off. On Docker, point it at a mounted volume so the cache survives redeploys. |
+| `YTDLP_CACHE_DIR` | Local audio cache directory (default `./cache`; the Docker image sets `/cache`). Set to `off`/`none`/`disabled` to turn caching off. |
 | `YTDLP_CACHE_MAX_MB` | Total cache size cap in MiB (default 2048). When exceeded, the least-recently-played files are evicted first. |
 
 To get cookies on a headless server: open a private/incognito browser window, sign in to YouTube (a throwaway account is safer than your personal one), export `cookies.txt` in Netscape format with a browser extension, then close the window without signing out. Keep the file fresh — YouTube rotates cookies and they expire, so if the bot check returns, export new cookies and update the secret. Base64-encode for `YTDLP_COOKIES_B64`, e.g. `base64 < cookies.txt | tr -d '\n'`.
 
 ### Local song cache
 
-Songs are cached locally so repeat plays are instant (`src/cache.rs`). The first play of a song streams live from `yt-dlp` as usual, while its audio is saved to disk alongside playback; once the track finishes cleanly the file is finalized. The next play of the same song reads straight from the file — no download, instant start, and a seekable source, so looping and seeking work natively. Songs are keyed by YouTube video ID (any `watch`/`shorts`/`youtu.be` domain maps to the same key) or, for other sites, by a stable hash of the URL. Incomplete downloads (skipped/stopped tracks) are discarded, stale partial files are cleared at startup, and the cache is capped by `YTDLP_CACHE_MAX_MB` with least-recently-played eviction. In Docker the default `./cache` lives inside the container and is wiped on redeploys — mount a volume and set `YTDLP_CACHE_DIR` to persist it.
+Songs are cached locally so repeat plays are instant (`src/cache.rs`). The first play of a song streams live from `yt-dlp` as usual, while its audio is saved to disk alongside playback; once the track finishes cleanly the file is finalized. The next play of the same song reads straight from the file — no download, instant start, and a seekable source, so looping and seeking work natively. Songs are keyed by YouTube video ID (any `watch`/`shorts`/`youtu.be` domain maps to the same key) or, for other sites, by a stable hash of the URL. Incomplete downloads (skipped/stopped tracks) are discarded, stale partial files are cleared at startup, and the cache is capped by `YTDLP_CACHE_MAX_MB` with least-recently-played eviction. The Docker image caches under `/cache` (directory created, owned by `fambot`), so an unmounted container still works — but the cache is wiped on redeploys. Mount storage over `/cache` to persist it. **On ZimaOS**, follow the app-data convention: map host `/DATA/AppData/fambot/cache` to container `/cache`, and make the host folder writable by the fambot uid:
+
+```bash
+sudo mkdir -p /DATA/AppData/fambot/cache
+sudo chown -R 10001:10001 /DATA/AppData/fambot
+```
+
+In the app's volume settings, map `/DATA/AppData/fambot/cache` → `/cache`; no `YTDLP_CACHE_DIR` override is needed since the image already points at `/cache`. On other platforms, any mounted volume works.
 
 ### Logging
 

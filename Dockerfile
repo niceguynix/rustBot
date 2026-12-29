@@ -37,7 +37,8 @@ ARG YT_DLP_VERSION=2026.12.12
 
 ENV HOME=/home/fambot \
     DENO_NO_UPDATE_CHECK=1 \
-    DENO_NO_PROMPT=1
+    DENO_NO_PROMPT=1 \
+    YTDLP_CACHE_DIR=/cache
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -63,6 +64,15 @@ RUN apt-get update \
     && useradd --system --uid 10001 --gid fambot --create-home --home-dir /home/fambot fambot
 
 WORKDIR /app
+
+# Local audio cache directory (see src/cache.rs): created in the image so an
+# unmounted container still caches under /cache. Bind-mount storage over it to
+# persist the cache across container recreation — on ZimaOS, follow the
+# app-data convention and map /DATA/AppData/fambot/cache to /cache, making the
+# host folder writable by the fambot uid (10001):
+#   sudo mkdir -p /DATA/AppData/fambot/cache
+#   sudo chown -R 10001:10001 /DATA/AppData/fambot
+RUN install -d -m 755 -o fambot -g fambot /cache
 
 COPY --from=builder /usr/local/bin/fambot /usr/local/bin/fambot
 
