@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::cache::{AudioCache, CacheWriter, cache_key};
 use crate::commands::controls::TrackMeta;
 use crate::modals::{Context, Error};
 use crate::track_events;
@@ -46,6 +47,10 @@ struct YtdlpSource {
     channel: poise::serenity_prelude::ChannelId,
     title: String,
     runtime: tokio::runtime::Handle,
+    /// Local-cache download (see [`crate::cache`]): the streamed audio is
+    /// tee'd into a `.part` file, finalized when the track ends cleanly, and
+    /// discarded when playback stops before it ends.
+    cache_write: Option<CacheWriter>,
 }
 
 impl YtdlpSource {
@@ -60,8 +65,17 @@ impl YtdlpSource {
         let token = self.token.clone();
         let channel = self.channel;
         let title = std::mem::take(&mut self.title);
+        let cache_write = self.cache_write.take();
         runtime.spawn_blocking(move || {
-            match child.wait() {
+            let status = child.wait();
+            let success = matches!(&status, Ok(code) if code.success());
+            // Finalize the cache download now that the process has finished:
+            // a clean exit means the file is complete, a failed one discards
+            // the partial download.
+            if let Some(writer) = cache_write {
+                writer.finish(success);
+            }
+            match status {
                 Ok(status) if !status.success() => {
                     tracing::warn!(title = %title, %status, "yt-dlp exited non-zero while streaming");
                     notify_runtime.spawn(async move {
@@ -92,6 +106,13 @@ impl std::io::Read for YtdlpSource {
             return Ok(0);
         };
         let read = stdout.read(buf)?;
+        // Tee the audio into the local cache while Songbird plays it. Writes
+        // are best-effort: a full or broken disk must never break playback.
+        if read > 0
+            && let Some(writer) = self.cache_write.as_mut()
+        {
+            writer.write(&buf[..read]);
+        }
         // A zero-length read on a non-empty buffer is EOF: yt-dlp closed stdout.
         if read == 0 && !buf.is_empty() {
             self.on_stream_end();
@@ -125,6 +146,11 @@ impl Drop for YtdlpSource {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        // Playback stopped before the track ended: the cache download is
+        // incomplete, so discard the partial file.
+        if let Some(writer) = self.cache_write.take() {
+            writer.discard();
         }
     }
 }
@@ -165,6 +191,11 @@ struct YtdlpCompose {
     channel: poise::serenity_prelude::ChannelId,
     title: String,
     runtime: tokio::runtime::Handle,
+    /// Local-cache recipe (see [`crate::cache`]): each recreated stream opens a
+    /// fresh `.part` writer when none is in progress, so looping a song that
+    /// was never cached can still populate the cache.
+    cache: Option<AudioCache>,
+    cache_key: Option<String>,
 }
 
 #[async_trait]
@@ -172,6 +203,12 @@ impl Compose for YtdlpCompose {
     fn create(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
         let child = spawn_ytdlp(&self.yt_dlp_args, &self.page_url)
             .map_err(|error| AudioStreamError::Fail(Box::new(error)))?;
+        // Opens a fresh writer only when no download for this song is in
+        // progress; otherwise the recreated stream just plays live.
+        let cache_write = match (self.cache.as_ref(), self.cache_key.as_deref()) {
+            (Some(cache), Some(key)) => cache.writer(key),
+            _ => None,
+        };
         Ok(AudioStream {
             input: Box::new(YtdlpSource {
                 child: Some(child),
@@ -179,6 +216,7 @@ impl Compose for YtdlpCompose {
                 channel: self.channel,
                 title: self.title.clone(),
                 runtime: self.runtime.clone(),
+                cache_write,
             }) as Box<dyn MediaSource>,
         })
     }
@@ -294,44 +332,72 @@ pub async fn play(
     let image = result.thumbnail.clone();
     tracing::debug!(title = %title, page_url = %page_url, "resolved track");
 
-    // Recreate recipe: lets Songbird re-spawn yt-dlp when it needs to rewind the
-    // non-seekable stream — which is exactly what looping does (seek back to the
-    // start). Built before the first spawn so both share the same arguments.
-    let compose = YtdlpCompose {
-        yt_dlp_args: data.yt_dlp.args().to_vec(),
-        page_url: page_url.clone(),
-        token: data.token.clone(),
-        channel: ctx.channel_id(),
-        title: title.clone(),
-        runtime: tokio::runtime::Handle::current(),
-    };
+    // Local audio cache (see crate::cache): a finalized file for this track
+    // replays instantly from disk — no yt-dlp audio process, and a seekable
+    // source (looping/seeking work natively). Otherwise the live stream is
+    // tee'd into the cache while it plays and finalized when the track ends
+    // cleanly, so the next play of the song is instant.
+    let cache = data.cache.clone();
+    let song_key = cache.as_ref().map(|_| cache_key(&page_url));
+    let cached_file = song_key
+        .as_deref()
+        .and_then(|key| cache.as_ref().and_then(|cache| cache.find(key)));
 
-    // Spawn yt-dlp. Its stdout (audio) is piped into Songbird through
-    // YtdlpSource, which watches the process exit status so mid-stream failures
-    // are reported instead of looking like a normal track end.
-    let child = match spawn_ytdlp(&compose.yt_dlp_args, &page_url) {
-        Ok(child) => child,
-        Err(error) => {
-            tracing::warn!(guild_id = guild_id.get(), title = %title, %error, "could not start yt-dlp");
-            finish(&ctx, &format!("Could not start yt-dlp: {error}"), None).await?;
-            return Ok(());
-        }
-    };
+    let input: Input = if let Some(path) = cached_file {
+        tracing::info!(path = %path.display(), title = %title, "playing cached track");
+        // songbird::input::File is seekable, so looping rewinds by seeking —
+        // no recreate-composer needed for cached tracks.
+        songbird::input::File::new(path).into()
+    } else {
+        // Recreate recipe: lets Songbird re-spawn yt-dlp when it needs to rewind the
+        // non-seekable stream — which is exactly what looping does (seek back to the
+        // start). Built before the first spawn so both share the same arguments.
+        let compose = YtdlpCompose {
+            yt_dlp_args: data.yt_dlp.args().to_vec(),
+            page_url: page_url.clone(),
+            token: data.token.clone(),
+            channel: ctx.channel_id(),
+            title: title.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            cache: cache.clone(),
+            cache_key: song_key.clone(),
+        };
 
-    let input: Input = Input::Live(
-        LiveInput::Raw(AudioStream {
-            input: Box::new(YtdlpSource {
-                child: Some(child),
-                token: data.token.clone(),
-                channel: ctx.channel_id(),
-                title: title.clone(),
-                runtime: tokio::runtime::Handle::current(),
-            }) as Box<dyn MediaSource>,
-        }),
-        // The composer lets Songbird recreate the stream on a backward seek
-        // (looping); without it, looping a live yt-dlp track cannot rewind.
-        Some(Box::new(compose)),
-    );
+        // Spawn yt-dlp. Its stdout (audio) is piped into Songbird through
+        // YtdlpSource, which watches the process exit status so mid-stream failures
+        // are reported instead of looking like a normal track end.
+        let child = match spawn_ytdlp(&compose.yt_dlp_args, &page_url) {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::warn!(guild_id = guild_id.get(), title = %title, %error, "could not start yt-dlp");
+                finish(&ctx, &format!("Could not start yt-dlp: {error}"), None).await?;
+                return Ok(());
+            }
+        };
+
+        // Start the cache download alongside playback. `None` when caching is
+        // disabled, or when another play of the same song is already writing
+        // the file (two writers would interleave).
+        let cache_write = song_key
+            .as_deref()
+            .and_then(|key| cache.as_ref().and_then(|cache| cache.writer(key)));
+
+        Input::Live(
+            LiveInput::Raw(AudioStream {
+                input: Box::new(YtdlpSource {
+                    child: Some(child),
+                    token: data.token.clone(),
+                    channel: ctx.channel_id(),
+                    title: title.clone(),
+                    runtime: tokio::runtime::Handle::current(),
+                    cache_write,
+                }) as Box<dyn MediaSource>,
+            }),
+            // The composer lets Songbird recreate the stream on a backward seek
+            // (looping); without it, looping a live yt-dlp track cannot rewind.
+            Some(Box::new(compose)),
+        )
+    };
 
     // Attach metadata to the track so the control panel (!controls) and the
     // track-start observers can render title, thumbnail, duration and requester

@@ -22,6 +22,7 @@ pub async fn create_bot(
         songbird: songbird.clone(),
         http_client,
         yt_dlp: crate::ytdlp::Config::from_env(),
+        cache: crate::cache::AudioCache::from_env(),
         token: token.to_owned(),
         notify_channels: Default::default(),
         pins: Default::default(),

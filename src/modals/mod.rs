@@ -42,6 +42,10 @@ pub struct Data {
     /// YouTube player-client overrides, IPv4). Shared by song resolution and
     /// the audio download process.
     pub yt_dlp: crate::ytdlp::Config,
+    /// Local audio cache (see [`crate::cache`]): songs are saved while they
+    /// stream and replay instantly from disk afterwards. `None` when caching
+    /// is disabled via `YTDLP_CACHE_DIR`.
+    pub cache: Option<crate::cache::AudioCache>,
     /// Bot token, used to build throwaway serenity `Http` clients for
     /// out-of-band notices posted outside of command handling (track failures,
     /// auto-disconnects). `serenity::Http` is not `Clone`, so notices construct

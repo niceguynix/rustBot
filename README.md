@@ -61,8 +61,14 @@ On a server/cloud IP YouTube commonly answers `yt-dlp` with `Sign in to confirm 
 | `YTDLP_PLAYER_CLIENT` | YouTube player-client override, e.g. `default,-web_embedded`. |
 | `YTDLP_EXTRACTOR_ARGS` | Extra `--extractor-args` value. |
 | `YTDLP_IPV4` | `1`/`true` to force IPv4 (`-4`); can help when IPv6 ranges are flagged. |
+| `YTDLP_CACHE_DIR` | Local audio cache directory (default `./cache`). Set to `off`/`none`/`disabled` to turn caching off. On Docker, point it at a mounted volume so the cache survives redeploys. |
+| `YTDLP_CACHE_MAX_MB` | Total cache size cap in MiB (default 2048). When exceeded, the least-recently-played files are evicted first. |
 
 To get cookies on a headless server: open a private/incognito browser window, sign in to YouTube (a throwaway account is safer than your personal one), export `cookies.txt` in Netscape format with a browser extension, then close the window without signing out. Keep the file fresh — YouTube rotates cookies and they expire, so if the bot check returns, export new cookies and update the secret. Base64-encode for `YTDLP_COOKIES_B64`, e.g. `base64 < cookies.txt | tr -d '\n'`.
+
+### Local song cache
+
+Songs are cached locally so repeat plays are instant (`src/cache.rs`). The first play of a song streams live from `yt-dlp` as usual, while its audio is saved to disk alongside playback; once the track finishes cleanly the file is finalized. The next play of the same song reads straight from the file — no download, instant start, and a seekable source, so looping and seeking work natively. Songs are keyed by YouTube video ID (any `watch`/`shorts`/`youtu.be` domain maps to the same key) or, for other sites, by a stable hash of the URL. Incomplete downloads (skipped/stopped tracks) are discarded, stale partial files are cleared at startup, and the cache is capped by `YTDLP_CACHE_MAX_MB` with least-recently-played eviction. In Docker the default `./cache` lives inside the container and is wiped on redeploys — mount a volume and set `YTDLP_CACHE_DIR` to persist it.
 
 ### Logging
 
@@ -84,7 +90,7 @@ git config core.hooksPath hooks
 ## How it works (brief)
 
 1. **Entry point** (`src/main.rs`) loads `.env` with `dotenv`, reads `DISCORD_TOKEN`, builds the Poise client (`src/bot.rs`) and starts it.
-2. **`!play`** (`src/commands/play.rs`, `src/ytdlp.rs`): defers the slash interaction (Discord requires an ack within 3 s), resolves the song via songbird's `YoutubeDl` source (search or URL) for metadata, spawns `yt-dlp` and pipes its stdout into Songbird through a wrapper that watches the process exit status (so mid-stream failures get reported), joins your voice channel, and enqueues the audio into songbird's **built-in per-guild `TrackQueue`** (the `builtin-queue` feature) — it plays immediately if idle, or after the current track finishes. Replies with an edited deferred message carrying the embed. Both `yt-dlp` invocations receive the shared env-configured options from `src/ytdlp.rs` (cookies, proxy, player client, IPv4); a YouTube bot check is reported in Discord with a hint to configure cookies.
+2. **`!play`** (`src/commands/play.rs`, `src/ytdlp.rs`): defers the slash interaction (Discord requires an ack within 3 s), resolves the song via songbird's `YoutubeDl` source (search or URL) for metadata, spawns `yt-dlp` and pipes its stdout into Songbird through a wrapper that watches the process exit status (so mid-stream failures get reported), joins your voice channel, and enqueues the audio into songbird's **built-in per-guild `TrackQueue`** (the `builtin-queue` feature) — it plays immediately if idle, or after the current track finishes. Replies with an edited deferred message carrying the embed. Both `yt-dlp` invocations receive the shared env-configured options from `src/ytdlp.rs` (cookies, proxy, player client, IPv4); a YouTube bot check is reported in Discord with a hint to configure cookies. The streamed audio is tee'd into the local cache (`src/cache.rs`) while it plays, so the next play of the song starts instantly from disk; a cached song plays without spawning `yt-dlp` at all.
 3. **Queue controls** (`src/commands/music.rs`): `pause`/`resume`/`skip`/`stop`/`queue`/`volume` fetch the guild's `TrackQueue` via `songbird.get(guild_id)` and act on it, after checking the caller is in the bot's voice channel (so bystanders can't control playback). Track state lives entirely inside songbird — the bot keeps no separate track map.
 4. **Control panel** (`src/commands/controls.rs`): `!controls` renders an embed + button rows from the current track's state (`TrackHandle::get_info`) and attached metadata (`TrackHandle::data`). Button clicks arrive as component interactions, are filtered by custom-id prefix in the event handler (`src/bot.rs`), act on the queue, and edit the panel message in place.
 5. **Track lifecycle** (`src/track_events.rs`): every track carries songbird event handlers (attached *before* enqueue, so the first track is caught too) for `TrackEvent::Play`/`End`. On start: channel announcement, pinned-message refresh (with Skip/Loop/Stop buttons), listening presence, and a session-stats increment. On end: once the queue has drained, pin deletion and presence cleanup. The handlers only spawn work onto the tokio runtime — songbird's event thread also advances the queue and must never block on HTTP.
@@ -100,6 +106,7 @@ git config core.hooksPath hooks
 - `src/commands/mod.rs` — re-exports the command modules.
 - `src/commands/play.rs` — `!play`.
 - `src/ytdlp.rs` — shared `yt-dlp` options/env config (cookies, proxy, player client, IPv4).
+- `src/cache.rs` — local audio cache: tee-while-streaming, finalize-on-clean-end, size-capped LRU eviction, YouTube-ID/URL-hash keys.
 - `src/commands/controls.rs` — `!controls` panel, track metadata, button-click handling (panel, now-playing pin, lyrics).
 - `src/commands/music.rs` — `!pause`, `!resume`, `!skip`, `!stop`, `!queue`, `!volume`, `!loop`, `!disconnect`.
 - `src/commands/nowplaying.rs` — `!nowplaying`: current-track readout (shares the track embed with `!controls`).

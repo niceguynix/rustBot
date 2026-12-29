@@ -1,6 +1,7 @@
 use std::env::var;
 
 mod bot;
+mod cache;
 mod commands;
 mod modals;
 mod track_events;
