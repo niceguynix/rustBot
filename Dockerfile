@@ -34,6 +34,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM debian:bookworm-slim AS runtime
 
 ARG YT_DLP_VERSION=2026.12.12
+# bgutil PO-token provider plugin. Must match the version of the sidecar server
+# image (brainicism/bgutil-ytdlp-pot-provider) running next to this container;
+# yt-dlp reaches it via YTDLP_EXTRACTOR_ARGS (youtubepot-bgutilhttp:base_url=...).
+ARG BGUTIL_POT_VERSION=2.0.2
 
 ENV HOME=/home/fambot \
     DENO_NO_UPDATE_CHECK=1 \
@@ -56,6 +60,7 @@ RUN apt-get update \
     && /opt/yt-dlp/bin/pip install --no-cache-dir \
         "yt-dlp==${YT_DLP_VERSION}" \
         yt-dlp-ejs \
+        "bgutil-ytdlp-pot-provider==${BGUTIL_POT_VERSION}" \
     && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp \
     && curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh \
     && yt-dlp --version \
