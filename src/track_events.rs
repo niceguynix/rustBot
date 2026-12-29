@@ -285,8 +285,9 @@ fn pin_buttons() -> Vec<CreateActionRow> {
 }
 
 /// The presence name for the current track, truncated to Discord's 128-char
-/// activity limit.
-fn listening_name(title: &str) -> String {
+/// activity limit. Shared with `!disconnect` so presence formatting stays in one
+/// place.
+pub(crate) fn listening_name(title: &str) -> String {
     const PREFIX: &str = "🎶 ";
     const LIMIT: usize = 128;
     let budget = LIMIT - PREFIX.chars().count() - 1; // room for an ellipsis

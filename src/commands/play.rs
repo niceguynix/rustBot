@@ -1,5 +1,8 @@
+use async_trait::async_trait;
 use poise::{CreateReply, serenity_prelude::CreateEmbed};
-use songbird::input::{AudioStream, Input, LiveInput, YoutubeDl, core::io::MediaSource};
+use songbird::input::{
+    AudioStream, AudioStreamError, Compose, Input, LiveInput, YoutubeDl, core::io::MediaSource,
+};
 use songbird::tracks::Track;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -126,6 +129,73 @@ impl Drop for YtdlpSource {
     }
 }
 
+/// Spawns the `yt-dlp` process that streams a song's audio to stdout. Shared by
+/// the initial stream (in [`play`]) and the recreate-composer ([`YtdlpCompose`])
+/// so that looping re-streams with exactly the same arguments.
+fn spawn_ytdlp(yt_dlp_args: &[String], page_url: &str) -> std::io::Result<std::process::Child> {
+    Command::new("yt-dlp")
+        .args(yt_dlp_args)
+        .args([
+            // --no-playlist keeps yt-dlp to a single video; --quiet keeps its
+            // progress chatter out of the logs (audio still flows via stdout).
+            "--no-playlist",
+            "--quiet",
+            "-f",
+            "ba[abr>0][vcodec=none]/best",
+            "-o",
+            "-",
+        ])
+        .arg(page_url)
+        .stdout(Stdio::piped())
+        .spawn()
+}
+
+/// Recreate recipe for the yt-dlp stream.
+///
+/// Songbird's live streams cannot be rewound: looping seeks back to the start of
+/// the track, and for a non-seekable source Songbird re-creates the stream via
+/// [`Compose::create`] instead. Without a composer, enabling loop would fail to
+/// rewind (the track would just end). This re-spawns `yt-dlp` with the same
+/// arguments, so looping streams the song again from the beginning.
+struct YtdlpCompose {
+    /// `yt-dlp` arguments (cookies, proxy, player client) shared with the first stream.
+    yt_dlp_args: Vec<String>,
+    page_url: String,
+    token: String,
+    channel: poise::serenity_prelude::ChannelId,
+    title: String,
+    runtime: tokio::runtime::Handle,
+}
+
+#[async_trait]
+impl Compose for YtdlpCompose {
+    fn create(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
+        let child = spawn_ytdlp(&self.yt_dlp_args, &self.page_url)
+            .map_err(|error| AudioStreamError::Fail(Box::new(error)))?;
+        Ok(AudioStream {
+            input: Box::new(YtdlpSource {
+                child: Some(child),
+                token: self.token.clone(),
+                channel: self.channel,
+                title: self.title.clone(),
+                runtime: self.runtime.clone(),
+            }) as Box<dyn MediaSource>,
+        })
+    }
+
+    async fn create_async(
+        &mut self,
+    ) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
+        // Spawning the process is quick and synchronous; [`should_create_async`]
+        // is false, so Songbird calls [`Self::create`] on its blocking pool.
+        self.create()
+    }
+
+    fn should_create_async(&self) -> bool {
+        false
+    }
+}
+
 #[poise::command(slash_command, prefix_command, user_cooldown = 10)]
 pub async fn play(
     ctx: Context<'_>,
@@ -224,27 +294,22 @@ pub async fn play(
     let image = result.thumbnail.clone();
     tracing::debug!(title = %title, page_url = %page_url, "resolved track");
 
+    // Recreate recipe: lets Songbird re-spawn yt-dlp when it needs to rewind the
+    // non-seekable stream — which is exactly what looping does (seek back to the
+    // start). Built before the first spawn so both share the same arguments.
+    let compose = YtdlpCompose {
+        yt_dlp_args: data.yt_dlp.args().to_vec(),
+        page_url: page_url.clone(),
+        token: data.token.clone(),
+        channel: ctx.channel_id(),
+        title: title.clone(),
+        runtime: tokio::runtime::Handle::current(),
+    };
+
     // Spawn yt-dlp. Its stdout (audio) is piped into Songbird through
     // YtdlpSource, which watches the process exit status so mid-stream failures
     // are reported instead of looking like a normal track end.
-    let child = match Command::new("yt-dlp")
-        .args(data.yt_dlp.args())
-        .args([
-            // --quiet keeps yt-dlp's own progress chatter (the "[youtube] ..."
-            // and "[download] ..." lines on its stderr) out of the logs; real
-            // warnings and errors still reach stderr, and audio flows through
-            // the piped stdout regardless.
-            "--no-playlist",
-            "--quiet",
-            "-f",
-            "ba[abr>0][vcodec=none]/best",
-            "-o",
-            "-",
-        ])
-        .arg(&page_url)
-        .stdout(Stdio::piped())
-        .spawn()
-    {
+    let child = match spawn_ytdlp(&compose.yt_dlp_args, &page_url) {
         Ok(child) => child,
         Err(error) => {
             tracing::warn!(guild_id = guild_id.get(), title = %title, %error, "could not start yt-dlp");
@@ -263,7 +328,9 @@ pub async fn play(
                 runtime: tokio::runtime::Handle::current(),
             }) as Box<dyn MediaSource>,
         }),
-        None,
+        // The composer lets Songbird recreate the stream on a backward seek
+        // (looping); without it, looping a live yt-dlp track cannot rewind.
+        Some(Box::new(compose)),
     );
 
     // Attach metadata to the track so the control panel (!controls) and the

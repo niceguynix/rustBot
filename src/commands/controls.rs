@@ -129,14 +129,10 @@ async fn toggle_loop(track: &TrackHandle) -> TrackResult<()> {
     }
 }
 
-/// Renders the panel for the given track: embed + buttons reflecting its
-/// current playback state.
-async fn render_panel(
-    track: &TrackHandle,
-    meta: &TrackMeta,
-) -> Result<(CreateEmbed, Vec<serenity_prelude::CreateActionRow>), Error> {
-    let state = track.get_info().await?;
-
+/// Renders the shared track-info embed (title, thumbnail, progress bar, volume,
+/// loop state, requester, paused state) from a track's current state. Used by the
+/// control panel and by `!nowplaying`, so both stay in sync.
+pub(crate) fn track_embed(state: &TrackState, meta: &TrackMeta) -> CreateEmbed {
     let time = match meta.duration {
         Some(total) => format!(
             "`{}`  **{} / {}**",
@@ -175,8 +171,17 @@ async fn render_panel(
     if let Some(thumbnail) = &meta.thumbnail {
         embed = embed.image(thumbnail);
     }
+    embed
+}
 
-    Ok((embed, panel_buttons(&state)))
+/// Renders the panel for the given track: embed + buttons reflecting its
+/// current playback state.
+async fn render_panel(
+    track: &TrackHandle,
+    meta: &TrackMeta,
+) -> Result<(CreateEmbed, Vec<serenity_prelude::CreateActionRow>), Error> {
+    let state = track.get_info().await?;
+    Ok((track_embed(&state, meta), panel_buttons(&state)))
 }
 
 #[poise::command(slash_command, prefix_command)]

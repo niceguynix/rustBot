@@ -11,9 +11,12 @@ A small Discord bot for playing music in voice channels, written in **Rust**. It
 | `!resume` | Resumes the current track. |
 | `!skip` | Skips the current track; the next queued track starts. |
 | `!stop` | Stops playback and clears the whole queue. |
+| `!disconnect` (aliases `!leave`, `!dc`) | Disconnects the bot from its voice channel and clears the queue; removes the pinned now-playing message and repoints or clears the listening presence. Like the music commands, only a listener in the bot's voice channel may use it. |
 | `!queue` | Reports how many tracks are still queued. |
 | `!volume <0-200>` | Sets the volume of the current track as a percentage (100 is normal; applies to the current track only). |
+| `!loop` | Toggles looping of the current track, or sets it explicitly with `on` / `off`. Looping rewinds the track; because the live yt-dlp stream can't seek backwards, Songbird re-creates it (via the recreate-composer attached in `!play`) so it replays from the start. |
 | `!controls` | Posts an interactive **control panel**: title/thumbnail embed with a live progress bar, plus buttons for pause/resume, skip, stop, loop, volume ±10%, and close. Clicking a button performs the action and updates the panel in place. |
+| `!nowplaying` (alias `!np`) | Quick readout of the current track — the same title/thumbnail/progress/volume/loop embed as `!controls`, but without the buttons. |
 | `!lyrics [song]` | Looks up lyrics on **lrclib.net** (free, no API key). For the current track with timestamped lyrics: posts an Apple Music-style **lyric card** — a 1600×900 JPEG rendered per line (blurred album-art backdrop with rounded art thumbnail, title/artist, highlighted lyric window, progress bar and times) as a plain image attachment with a stop button. The next line's frame is rendered ahead; each line change swaps in the new attachment, and Discord's ThumbHash placeholder (near-identical between frames) covers the load instead of collapsing a blank embed image. The current line is in message state, so a channel/screen remount shows the right frame. Polls handle pauses, forward seeks, backward seeks/loop restarts, track changes and queue drain; if rendering or posting the card fails it falls back to a formatted text embed with the same timed per-line edits. ⏹ button, a new `!lyrics`, or the track changing stops it. With a song name: plain-lyrics lookup for any song (timestamped-only lyrics get shown with times stripped). |
 | `!stats` | Session listening stats for the server: songs played, time listened, and top requesters. In-memory — resets on restart. |
 | `!ping` (also `!test`) | Sends `pong bruh`. |
@@ -98,7 +101,8 @@ git config core.hooksPath hooks
 - `src/commands/play.rs` — `!play`.
 - `src/ytdlp.rs` — shared `yt-dlp` options/env config (cookies, proxy, player client, IPv4).
 - `src/commands/controls.rs` — `!controls` panel, track metadata, button-click handling (panel, now-playing pin, lyrics).
-- `src/commands/music.rs` — `!pause`, `!resume`, `!skip`, `!stop`, `!queue`, `!volume`.
+- `src/commands/music.rs` — `!pause`, `!resume`, `!skip`, `!stop`, `!queue`, `!volume`, `!loop`, `!disconnect`.
+- `src/commands/nowplaying.rs` — `!nowplaying`: current-track readout (shares the track embed with `!controls`).
 - `src/commands/lyrics.rs` — `!lyrics`: lrclib lookup, LRC parsing, live-synced message.
 - `src/lyrics_card.rs` — Apple Music-style lyric card frame renderer (1600×900 JPEG).
 - `src/commands/stats.rs` — `!stats`: session listening stats.

@@ -34,12 +34,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Graceful shutdown: Docker/Dokploy send SIGTERM on redeploys; Ctrl+C is
     // SIGINT for local runs. On either signal, leave every voice channel
     // cleanly before exiting so Discord does not see abrupt voice drops.
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    tokio::select! {
-        started = client.start() => started?,
-        _ = terminate.recv() => tracing::info!("shutdown signal received"),
-        _ = interrupt.recv() => tracing::info!("shutdown signal received"),
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        tokio::select! {
+            started = client.start() => started?,
+            _ = terminate.recv() => tracing::info!("shutdown signal received"),
+            _ = interrupt.recv() => tracing::info!("shutdown signal received"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows has no POSIX SIGTERM/SIGINT; Ctrl+C is the equivalent signal
+        // for local runs. Containerised deployments still run Linux and take the
+        // Unix branch above (Docker sends SIGTERM from the Linux side).
+        tokio::select! {
+            started = client.start() => started?,
+            _ = tokio::signal::ctrl_c() => tracing::info!("shutdown signal received"),
+        }
     }
 
     let guilds: Vec<_> = songbird.iter().map(|(guild_id, _)| guild_id).collect();
