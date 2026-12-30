@@ -30,6 +30,34 @@ use base64::Engine;
 /// Filename used when cookie contents come from an environment variable.
 const COOKIE_TEMP_FILE: &str = "fambot-yt-dlp-cookies.txt";
 
+/// The exact magic header line the Netscape cookie parser requires. Python's
+/// `http.cookiejar` matches the first line against `#( Netscape)? HTTP Cookie
+/// File` with "HTTP" in upper case, so a misspelled header (e.g. `HTtP`, which
+/// browser/extension exports sometimes produce) makes `yt-dlp` reject the whole
+/// file with "does not look like a Netscape format cookies file".
+const NETSCAPE_MAGIC_HEADER: &str = "# Netscape HTTP Cookie File";
+
+/// Ensures the cookie contents start with the verbatim Netscape magic header.
+///
+/// Cookie exports pasted into an environment variable occasionally arrive with a
+/// misspelled or missing header. Rather than letting `yt-dlp` refuse the file,
+/// repair it here: a first line that is a comment mentioning "cookie file" is
+/// replaced with the canonical header, and a file with no header gets one
+/// prepended. Comment lines are ignored by the parser, so this is always safe.
+fn sanitize_netscape_header(contents: &str) -> Cow<'_, str> {
+    if contents.starts_with(NETSCAPE_MAGIC_HEADER) {
+        return Cow::Borrowed(contents);
+    }
+    let mut lines: Vec<&str> = contents.lines().collect();
+    if let Some(first) = lines.first() {
+        if first.starts_with('#') && first.to_ascii_lowercase().contains("cookie file") {
+            lines[0] = NETSCAPE_MAGIC_HEADER;
+            return Cow::Owned(lines.join("\n") + "\n");
+        }
+    }
+    Cow::Owned(format!("{NETSCAPE_MAGIC_HEADER}\n{contents}"))
+}
+
 /// Extra arguments for every `yt-dlp` invocation. Empty when nothing is
 /// configured.
 #[derive(Clone, Debug, Default)]
@@ -91,6 +119,13 @@ fn build_args(settings: &Settings) -> Vec<String> {
 /// Writes cookie file contents to a private temp file yt-dlp can read (and
 /// update). Returns its path on success.
 fn write_cookie_file(contents: &str) -> Option<String> {
+    let sanitized = sanitize_netscape_header(contents);
+    if sanitized != contents {
+        tracing::warn!(
+            "yt-dlp cookie file header was not the verbatim Netscape magic line; repaired it"
+        );
+    }
+    let contents = sanitized;
     let path: PathBuf = std::env::temp_dir().join(COOKIE_TEMP_FILE);
     let result = (|| -> std::io::Result<()> {
         #[cfg(unix)]
@@ -264,5 +299,30 @@ mod tests {
         );
         // Real multiline input is left untouched.
         assert_eq!(unescape_cookie_env("a\nb"), "a\nb");
+    }
+
+    #[test]
+    fn leaves_valid_netscape_header_untouched() {
+        let good = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n";
+        assert_eq!(sanitize_netscape_header(good), good);
+    }
+
+    #[test]
+    fn repairs_misspelled_netscape_header() {
+        // The exact corruption seen in production: lowercase "t" in "HTtP".
+        let broken = "# Netscape HTtP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n";
+        assert_eq!(
+            sanitize_netscape_header(broken),
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n"
+        );
+    }
+
+    #[test]
+    fn prepends_header_when_missing() {
+        let no_header = ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n";
+        assert_eq!(
+            sanitize_netscape_header(no_header),
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n"
+        );
     }
 }
