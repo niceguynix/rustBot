@@ -1,3 +1,7 @@
+# bgutil POT provider version: the yt-dlp plugin (pip) and the in-image POT
+# server (compiled artifacts from the official sidecar image) must match.
+ARG BGUTIL_POT_VERSION=2.0.2
+
 FROM rust:1-bookworm AS builder
 
 WORKDIR /app
@@ -31,18 +35,28 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cargo build --locked --release \
     && cp /app/target/release/fambot /usr/local/bin/fambot
 
-FROM debian:bookworm-slim AS runtime
+# Compiled bgutil POT server + its production dependencies, taken from the
+# official sidecar image (built on the same Node 26 base as the runtime below,
+# so the canvas native module and Node ABI are guaranteed compatible).
+FROM brainicism/bgutil-ytdlp-pot-provider:${BGUTIL_POT_VERSION} AS potserver
+
+FROM node:26-bookworm-slim AS runtime
 
 ARG YT_DLP_VERSION=2026.12.12
-# bgutil PO-token provider plugin. Must match the version of the sidecar server
-# image (brainicism/bgutil-ytdlp-pot-provider) running next to this container;
-# yt-dlp reaches it via YTDLP_EXTRACTOR_ARGS (youtubepot-bgutilhttp:base_url=...).
+# Re-declared for the pip install below; the global ARG above feeds the
+# potserver FROM line.
 ARG BGUTIL_POT_VERSION=2.0.2
 
+# Defaults so playback works even with an empty Dokploy env: web_music is the
+# only player client that passes YouTube's bot-check from this server's IP,
+# and the POT server runs in this same container on localhost. Dokploy env
+# vars override these.
 ENV HOME=/home/fambot \
     DENO_NO_UPDATE_CHECK=1 \
     DENO_NO_PROMPT=1 \
-    YTDLP_CACHE_DIR=/cache
+    YTDLP_CACHE_DIR=/cache \
+    YTDLP_PLAYER_CLIENT=web_music \
+    YTDLP_EXTRACTOR_ARGS=youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -81,6 +95,14 @@ RUN install -d -m 755 -o fambot -g fambot /cache
 
 COPY --from=builder /usr/local/bin/fambot /usr/local/bin/fambot
 
+# bgutil POT server (compiled + prod deps) from the official image.
+COPY --from=potserver --chown=fambot:fambot /app /opt/pot-server
+
+# docker/entrypoint.sh starts the POT server in the background (restarted if it
+# exits), waits for it to answer, then execs the bot as PID 1.
+COPY --chmod=755 docker/entrypoint.sh /entrypoint.sh
+
 USER fambot
 
-ENTRYPOINT ["/usr/local/bin/fambot"]
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["/usr/local/bin/fambot"]
